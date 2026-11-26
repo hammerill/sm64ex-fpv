@@ -54,8 +54,11 @@ DISCORDRPC ?= 0
 # Enable the FPV drone (links libfpv from a libfpv checkout and its build folder)
 FPV_DRONE ?= 0
 LIBFPV_DIR ?= ../libfpv
-# Kamikaze drone: needs libfpv built with -DLIBFPV_KAMIKAZE=ON (build folders get a -kamikaze suffix)
-FPV_KAMIKAZE ?= 0
+# Kamikaze drone: needs libfpv built with -DLIBFPV_KAMIKAZE=ON (build folders get a -kamikaze suffix).
+# The game and libfpv must be of one kind: fpv_frame's layout differs (libfpv docs/INTEGRATION.md
+# "Build the game for the same kind of libfpv"). On by default on a kamikaze dev machine
+# (LIBFPV_KAMIKAZE_DEV=1 or true, libfpv CLAUDE.md); CI never sets the variable.
+FPV_KAMIKAZE ?= $(if $(filter 1 true,$(LIBFPV_KAMIKAZE_DEV)),1,0)
 # Betaflight `diff all` imported on the first run; web builds default to the one of libfpv's web demo
 # (FPV_BF_CONFIG= to start from libfpv's defaults)
 ifeq ($(TARGET_WEB),1)
@@ -768,6 +771,13 @@ ifeq ($(FPV_DRONE),1)
     LIBFPV_BUILD ?= $(LIBFPV_DIR)/build/linux$(LIBFPV_SUFFIX)
     LDFLAGS += -L$(LIBFPV_BUILD) -lfpv -Wl,-rpath,'$$ORIGIN'
     FPV_LIBS := $(BUILD_DIR)/libfpv.so.0
+  endif
+  # a libfpv of the other kind would fill every frame shifted: stop here instead
+  LIBFPV_BUILT_KAMIKAZE := $(shell sed -n 's/^LIBFPV_KAMIKAZE:BOOL=//p' "$(LIBFPV_BUILD)/CMakeCache.txt" 2>/dev/null)
+  ifneq ($(LIBFPV_BUILT_KAMIKAZE),)
+    ifneq ($(LIBFPV_BUILT_KAMIKAZE),$(if $(filter 1,$(FPV_KAMIKAZE)),ON,OFF))
+      $(error $(LIBFPV_BUILD) is a libfpv with LIBFPV_KAMIKAZE=$(LIBFPV_BUILT_KAMIKAZE) but FPV_KAMIKAZE=$(FPV_KAMIKAZE): build with FPV_KAMIKAZE=$(if $(filter ON,$(LIBFPV_BUILT_KAMIKAZE)),1,0) or pick another LIBFPV_BUILD)
+    endif
   endif
 endif
 

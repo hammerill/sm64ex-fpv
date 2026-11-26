@@ -56,7 +56,7 @@ jobs:
         run: |
           source ~/emsdk/emsdk_env.sh
           # web builds import libfpv's assets/configs/hammerill.diff.txt (FPV_BF_CONFIG)
-          make TARGET_WEB=1 FPV_DRONE=1 -j"$(nproc)"
+          make TARGET_WEB=1 FPV_DRONE=1 FPV_KAMIKAZE=0 -j"$(nproc)"
           mkdir -p build/site
           cp build/us_web/sm64.us.f3dex2e.html build/site/index.html
           cp build/us_web/sm64.us.f3dex2e.js build/us_web/sm64.us.f3dex2e.wasm build/site/

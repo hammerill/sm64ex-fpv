@@ -1510,11 +1510,48 @@ static void set_controls(void) {
     if (fpv_controls_set(c, CONTROL_COUNT - 1) != FPV_OK) test_log("fpv_controls_set: %s", fpv_last_error());
 }
 
+// Whether the libfpv this game runs with is a kamikaze build (1), a plain one (0), or unknown (-1).
+// libfpv.h lays fpv_frame out differently with LIBFPV_KAMIKAZE (12 radio channels instead of 10),
+// so a libfpv of the other kind would fill every frame 8 bytes off from where the game reads it
+// (libfpv docs/INTEGRATION.md "Build the game for the same kind of libfpv").
+static int libfpv_kamikaze(void) {
+#if defined(TARGET_WEB) || defined(__EMSCRIPTEN__)
+    return -1; // linked statically: the Makefile checks the kind
+#else
+#if defined(_WIN32)
+    const char *name = "libfpv.dll";
+#elif defined(__APPLE__)
+    const char *name = "libfpv.0.dylib";
+#else
+    const char *name = "libfpv.so.0";
+#endif
+    void *lib = SDL_LoadObject(name);
+    if (!lib) return -1;
+    int kamikaze = SDL_LoadFunction(lib, "fpv_kamikaze_poll_detonation") != NULL;
+    SDL_UnloadObject(lib);
+    SDL_ClearError();
+    return kamikaze;
+#endif
+}
+
 void fpv_sm64_init(void) {
     if (sInited) return;
     char dir[SYS_MAX_PATH];
     snprintf(dir, sizeof(dir), "%s/fpv.log", sys_user_path());
     sTestLog = fopen(dir, "w");
+#ifdef LIBFPV_KAMIKAZE
+    const int gameKamikaze = 1;
+#else
+    const int gameKamikaze = 0;
+#endif
+    int libKamikaze = libfpv_kamikaze();
+    if (libKamikaze >= 0 && libKamikaze != gameKamikaze) {
+        fprintf(stderr, "fpv: libfpv is a %s build but this game was built for a %s one: no drone (build with FPV_KAMIKAZE=%d)\n",
+                libKamikaze ? "kamikaze" : "plain", gameKamikaze ? "kamikaze" : "plain", libKamikaze);
+        test_log("libfpv is a %s build but this game was built for a %s one: not initialised (build with FPV_KAMIKAZE=%d)",
+                 libKamikaze ? "kamikaze" : "plain", gameKamikaze ? "kamikaze" : "plain", libKamikaze);
+        return;
+    }
     s32 freshData;
     choose_data_dir(dir, sizeof(dir), &freshData);
 
