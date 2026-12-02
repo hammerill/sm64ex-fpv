@@ -18,6 +18,8 @@
 
 #ifdef OSX_BUILD
 #include <SDL2/SDL_opengl.h>
+#elif defined(TARGET_VITA)
+#include <vitaGL.h> // VitaSDK's OpenGL (ES)
 #else
 #include <SDL2/SDL_opengles2.h>
 #endif
@@ -148,6 +150,9 @@ const SDL_Scancode scancode_rmapping_nonextended[][2] = {
 #define IS_FULLSCREEN() ((SDL_GetWindowFlags(wnd) & SDL_WINDOW_FULLSCREEN_DESKTOP) != 0)
 
 static void gfx_sdl_set_fullscreen(void) {
+#ifdef TARGET_VITA
+    return; // always the whole screen
+#endif
     if (configWindow.reset)
         configWindow.fullscreen = false;
     if (configWindow.fullscreen == IS_FULLSCREEN())
@@ -163,6 +168,11 @@ static void gfx_sdl_set_fullscreen(void) {
 }
 
 static void gfx_sdl_reset_dimension_and_pos(void) {
+#ifdef TARGET_VITA
+    configWindow.reset = false;
+    SDL_GL_SetSwapInterval(configWindow.vsync);
+    return; // the screen's size, whatever the config says
+#endif
     if (configWindow.exiting_fullscreen)
         configWindow.exiting_fullscreen = false;
 
@@ -206,6 +216,14 @@ static void gfx_sdl_init(const char *window_title) {
 
     int xpos = (configWindow.x == WAPI_WIN_CENTERPOS) ? SDL_WINDOWPOS_CENTERED : configWindow.x;
     int ypos = (configWindow.y == WAPI_WIN_CENTERPOS) ? SDL_WINDOWPOS_CENTERED : configWindow.y;
+
+#ifdef TARGET_VITA
+    // the whole screen; vitaGL (under SDL) compiles the GLSL shaders through libshacccg
+    configWindow.w = 960;
+    configWindow.h = 544;
+    configWindow.fullscreen = true;
+    xpos = ypos = 0;
+#endif
 
     wnd = SDL_CreateWindow(
         window_title,
@@ -299,6 +317,17 @@ static void gfx_sdl_handle_events(void) {
             case SDL_MOUSEWHEEL:
                 fpv_sm64_mouse_wheel(event.wheel.x, event.wheel.y);
                 break;
+#ifdef TARGET_VITA
+            case SDL_FINGERDOWN:
+                // no F8 key: a second finger on the front screen opens and closes the drone's
+                // settings (one finger is the mouse in them)
+                if (event.tfinger.touchId == SDL_GetTouchDevice(0) &&
+                    SDL_GetNumTouchFingers(event.tfinger.touchId) == 2) {
+                    fpv_sm64_key(FPV_KEY_F8, 1);
+                    fpv_sm64_key(FPV_KEY_F8, 0);
+                }
+                break;
+#endif
 #endif
             case SDL_WINDOWEVENT: // TODO: Check if this makes sense to be included in the Web build
                 if (!IS_FULLSCREEN()) {

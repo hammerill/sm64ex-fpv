@@ -127,6 +127,12 @@ static inline bool copy_userdata(const char *userdir) {
 }
 
 const char *sys_user_path(void) {
+#ifdef TARGET_VITA
+    // every homebrew keeps its files in ux0:data
+    static const char *vitaPath = "ux0:data/sm64ex-fpv";
+    if (!fs_sys_dir_exists(vitaPath)) fs_sys_mkdir(vitaPath);
+    return vitaPath;
+#endif
 #if defined(TARGET_WEB) && defined(FPV_DRONE)
     // libfpv keeps this folder in IndexedDB, so the config and drone settings survive a reload
     return FPV_WEB_DATA_DIR;

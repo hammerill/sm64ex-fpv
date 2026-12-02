@@ -25,7 +25,9 @@
 
 #ifdef WAPI_SDL2
 # include <SDL2/SDL.h>
-# ifdef USE_GLES
+# ifdef TARGET_VITA
+#  include <vitaGL.h> // VitaSDK's OpenGL (ES)
+# elif defined(USE_GLES)
 #  include <SDL2/SDL_opengles2.h>
 # else
 #  include <SDL2/SDL_opengl.h>

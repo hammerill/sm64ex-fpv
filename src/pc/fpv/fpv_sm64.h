@@ -62,6 +62,10 @@ s32 fpv_sm64_drone_pose(Mat4 pose);
 
 // gfx_pc (renderer thread = main thread): after the 3D scene, and at the end of the frame
 void fpv_sm64_gfx_scene_done(int width, int height);
+#ifdef TARGET_VITA
+// before the frame's clear: the goggles' scene goes into a texture for the lens
+void fpv_sm64_gfx_frame_begin(int width, int height);
+#endif
 void fpv_sm64_gfx_frame_done(int width, int height);
 
 // pc_main: adds motor sound to the game's 32 kHz stereo output

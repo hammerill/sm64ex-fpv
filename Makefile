@@ -27,6 +27,12 @@ TARGET_RPI ?= 0
 # Build for Emscripten/WebGL
 TARGET_WEB ?= 0
 
+# Build for the PS Vita with VitaSDK ($VITASDK, packages vitaGL and sdl2_vitagl): make TARGET_VITA=1 vpk
+TARGET_VITA ?= 0
+VITA_APPNAME ?= SM64 FPV
+VITA_TITLEID ?= SMFP00064
+VITA_VERSION ?= 01.00
+
 # Makeflag to enable OSX fixes
 OSX_BUILD ?= 0
 
@@ -122,8 +128,16 @@ ifeq ($(WINDOWS_BUILD),1)
   endif
 endif
 
-# macOS overrides
-ifeq ($(HOST_OS),Darwin)
+# PS Vita: VitaSDK's cross toolchain, whatever the host
+ifeq ($(TARGET_VITA),1)
+  CROSS := arm-vita-eabi-
+  ifneq ($(VITASDK),)
+    export PATH := $(VITASDK)/bin:$(PATH)
+  endif
+endif
+
+# macOS overrides (a macOS host building for the Vita uses VitaSDK's GNU tools instead)
+ifeq ($(HOST_OS)$(TARGET_VITA),Darwin0)
   OSX_BUILD := 1
   # Apple Clang from the Xcode command line tools
   CC := clang
@@ -237,6 +251,10 @@ ifeq ($(TARGET_WEB),1)
   VERSION_CFLAGS := $(VERSION_CFLAGS) -DTARGET_WEB -DUSE_GLES
 endif
 
+ifeq ($(TARGET_VITA),1) # OpenGL ES 2 through vitaGL (GLSL translated to Cg at run time)
+  VERSION_CFLAGS := $(VERSION_CFLAGS) -DTARGET_VITA -DUSE_GLES
+endif
+
 # Check backends
 
 ifneq (,$(filter $(RENDER_API),D3D11 D3D12))
@@ -291,6 +309,8 @@ BUILD_DIR_BASE := build
 
 ifeq ($(TARGET_WEB),1)
   BUILD_DIR := $(BUILD_DIR_BASE)/$(VERSION)_web
+else ifeq ($(TARGET_VITA),1)
+  BUILD_DIR := $(BUILD_DIR_BASE)/$(VERSION)_vita
 else
   BUILD_DIR := $(BUILD_DIR_BASE)/$(VERSION)_pc
 endif
@@ -299,6 +319,9 @@ LIBULTRA := $(BUILD_DIR)/libultra.a
 
 ifeq ($(TARGET_WEB),1)
 EXE := $(BUILD_DIR)/$(TARGET).html
+else ifeq ($(TARGET_VITA),1)
+EXE := $(BUILD_DIR)/$(TARGET).vita.elf
+VPK := $(BUILD_DIR)/$(TARGET).vpk
 	else
 	ifeq ($(WINDOWS_BUILD),1)
 		EXE := $(BUILD_DIR)/$(TARGET).exe
@@ -356,6 +379,11 @@ OPT_FLAGS += $(BITS)
 
 ifeq ($(TARGET_WEB),1)
   OPT_FLAGS := -O3
+endif
+
+ifeq ($(TARGET_VITA),1)
+  # char is signed in the game's code, as on the other ports
+  OPT_FLAGS := $(if $(filter 1,$(DEBUG)),-g -O1,-O2) -mtune=cortex-a9 -mfpu=neon -fsigned-char
 endif
 
 ifeq ($(TARGET_RPI),1)
@@ -497,7 +525,9 @@ endif
 
 LD := $(CC)
 
-ifeq ($(DISCORDRPC),1)
+ifeq ($(TARGET_VITA),1)
+  LD := $(CXX) # libfpv is C++
+else ifeq ($(DISCORDRPC),1)
   LD := $(CXX)
 else ifeq ($(WINDOWS_BUILD),1)
   ifeq ($(CROSS),i686-w64-mingw32.static-) # fixes compilation in MXE on Linux and WSL
@@ -546,6 +576,8 @@ ifeq ($(WINDOW_API),DXGI)
 else ifeq ($(findstring SDL,$(WINDOW_API)),SDL)
   ifeq ($(WINDOWS_BUILD),1)
     BACKEND_LDFLAGS += -lglew32 -lglu32 -lopengl32
+  else ifeq ($(TARGET_VITA),1)
+    # vitaGL comes with SDL2 (sdl2_vitagl's pkg-config, below)
   else ifeq ($(TARGET_RPI),1)
     BACKEND_LDFLAGS += -lGLESv2
   else ifeq ($(OSX_BUILD),1)
@@ -577,7 +609,11 @@ else ifeq ($(SDL1_USED),1)
   BACKEND_CFLAGS += -DHAVE_SDL1=1
 endif
 
-ifneq ($(SDL1_USED)$(SDL2_USED),00)
+ifeq ($(TARGET_VITA),1)
+  # VitaSDK has no sdl2-config: its pkg-config
+  BACKEND_CFLAGS += $(shell $(CROSS)pkg-config --cflags sdl2)
+  BACKEND_LDFLAGS += $(shell $(CROSS)pkg-config --libs sdl2)
+else ifneq ($(SDL1_USED)$(SDL2_USED),00)
   ifneq ($(filter 1,$(OSX_BUILD) $(WINDOWS_BUILD)),)
     # the homebrew and official MinGW sdl2-config give include path as `.../include/SDL2` instead of `.../include`
     SDL_PREFIX := $(shell $(SDLCONFIG) --prefix)
@@ -644,8 +680,8 @@ ifeq ($(FPV_DRONE),1)
     ifeq ($(wildcard $(FPV_BF_CONFIG)),)
       $(error FPV_BF_CONFIG: $(FPV_BF_CONFIG) not found)
     endif
-    # web builds embed it in the page's virtual file system
-    FPV_BF_CONFIG_PATH := $(if $(filter 1,$(TARGET_WEB)),/bf_config.txt,$(abspath $(FPV_BF_CONFIG)))
+    # web builds embed it in the page's virtual file system, Vita builds in the package
+    FPV_BF_CONFIG_PATH := $(if $(filter 1,$(TARGET_WEB)),/bf_config.txt,$(if $(filter 1,$(TARGET_VITA)),app0:bf_config.txt,$(abspath $(FPV_BF_CONFIG))))
     CC_CHECK += -DFPV_BF_CONFIG='"$(FPV_BF_CONFIG_PATH)"'
     CFLAGS += -DFPV_BF_CONFIG='"$(FPV_BF_CONFIG_PATH)"'
   endif
@@ -728,6 +764,12 @@ else ifeq ($(WINDOWS_BUILD),1)
 else ifeq ($(TARGET_RPI),1)
   LDFLAGS := $(OPT_FLAGS) -lm $(BACKEND_LDFLAGS) -no-pie
 
+else ifeq ($(TARGET_VITA),1)
+  # -q keeps the relocations vita-elf-create needs
+  # pthread whole: libstdc++ only refers to it weakly (std::condition_variable,
+  # std::call_once), which pulls nothing from a static library
+  LDFLAGS := -Wl,-q $(OPT_FLAGS) $(BACKEND_LDFLAGS) -lScePower_stub -lSceAppMgr_stub -Wl,--whole-archive -lpthread -Wl,--no-whole-archive -lm
+
 else ifeq ($(OSX_BUILD),1)
   LDFLAGS := -lm $(PLATFORM_LDFLAGS) $(BACKEND_LDFLAGS) -lpthread
 
@@ -749,7 +791,12 @@ endif # End of LDFLAGS
 FPV_LIBS :=
 ifeq ($(FPV_DRONE),1)
   LIBFPV_SUFFIX := $(if $(filter 1,$(FPV_KAMIKAZE)),-kamikaze,)
-  ifeq ($(TARGET_WEB),1)
+  ifeq ($(TARGET_VITA),1)
+    # linked statically into the executable (libfpv docs/VITA.md); before the libraries it calls
+    LIBFPV_BUILD ?= $(LIBFPV_DIR)/build/vita$(LIBFPV_SUFFIX)
+    FPV_STATIC := $(LIBFPV_BUILD)/libfpv.a
+    LDFLAGS := $(FPV_STATIC) $(LDFLAGS) -lSceCtrl_stub -lSceKernelThreadMgr_stub
+  else ifeq ($(TARGET_WEB),1)
     # linked statically into the WebAssembly module (libfpv docs/WEB.md)
     LIBFPV_BUILD ?= $(LIBFPV_DIR)/build/web$(LIBFPV_SUFFIX)
     FPV_STATIC := $(LIBFPV_BUILD)/libfpv.a
@@ -774,6 +821,10 @@ ifeq ($(FPV_DRONE),1)
   endif
   # a libfpv of the other kind would fill every frame shifted: stop here instead
   LIBFPV_BUILT_KAMIKAZE := $(shell sed -n 's/^LIBFPV_KAMIKAZE:BOOL=//p' "$(LIBFPV_BUILD)/CMakeCache.txt" 2>/dev/null)
+  # CMake takes on, ON, 1, TRUE, YES... as true: compare as ON or OFF
+  ifneq ($(LIBFPV_BUILT_KAMIKAZE),)
+    LIBFPV_BUILT_KAMIKAZE := $(if $(filter 1 on On ON true True TRUE yes Yes YES y Y,$(LIBFPV_BUILT_KAMIKAZE)),ON,OFF)
+  endif
   ifneq ($(LIBFPV_BUILT_KAMIKAZE),)
     ifneq ($(LIBFPV_BUILT_KAMIKAZE),$(if $(filter 1,$(FPV_KAMIKAZE)),ON,OFF))
       $(error $(LIBFPV_BUILD) is a libfpv with LIBFPV_KAMIKAZE=$(LIBFPV_BUILT_KAMIKAZE) but FPV_KAMIKAZE=$(FPV_KAMIKAZE): build with FPV_KAMIKAZE=$(if $(filter ON,$(LIBFPV_BUILT_KAMIKAZE)),1,0) or pick another LIBFPV_BUILD)
@@ -1138,6 +1189,26 @@ $(BUILD_DIR)/%.o: %.s
 $(EXE): $(O_FILES) $(MIO0_FILES:.mio0=.o) $(SOUND_OBJ_FILES) $(ULTRA_O_FILES) $(GODDARD_O_FILES) $(if $(RPC_LIBS),$(BUILD_DIR)/$(RPC_LIBS),) $(FPV_STATIC) $(if $(filter 1,$(TARGET_WEB)),web/shell.html $(FPV_BF_CONFIG),) | $(FPV_LIBS)
 	$(LD) -L $(BUILD_DIR) -o $@ $(O_FILES) $(SOUND_OBJ_FILES) $(ULTRA_O_FILES) $(GODDARD_O_FILES) $(LDFLAGS)
 
+# PS Vita package: make TARGET_VITA=1 vpk (pass the same options as the build, e.g. FPV_DRONE=1)
+ifeq ($(TARGET_VITA),1)
+VITA_SCE_SYS := $(wildcard vita/sce_sys/*.png vita/sce_sys/livearea/contents/*)
+
+$(VPK): $(EXE) $(VITA_SCE_SYS) $(if $(filter 1,$(FPV_DRONE)),$(FPV_BF_CONFIG),)
+	$(CROSS)strip -g -o $(EXE).stripped $<
+	vita-elf-create $(EXE).stripped $(BUILD_DIR)/$(TARGET).velf
+	vita-make-fself -c $(BUILD_DIR)/$(TARGET).velf $(BUILD_DIR)/eboot.bin
+	vita-mksfoex -s TITLE_ID="$(VITA_TITLEID)" -d ATTRIBUTE2=12 -s APP_VER="$(VITA_VERSION)" "$(VITA_APPNAME)" $(BUILD_DIR)/param.sfo
+	vita-pack-vpk -s $(BUILD_DIR)/param.sfo -b $(BUILD_DIR)/eboot.bin \
+		-a vita/sce_sys/icon0.png=sce_sys/icon0.png \
+		-a vita/sce_sys/livearea/contents/bg.png=sce_sys/livearea/contents/bg.png \
+		-a vita/sce_sys/livearea/contents/startup.png=sce_sys/livearea/contents/startup.png \
+		-a vita/sce_sys/livearea/contents/template.xml=sce_sys/livearea/contents/template.xml \
+		$(if $(and $(filter 1,$(FPV_DRONE)),$(FPV_BF_CONFIG)),-a $(FPV_BF_CONFIG)=bf_config.txt) \
+		$@
+
+vpk: $(VPK)
+endif
+
 # macOS .app bundle: make app (pass the same options as the build, e.g. FPV_DRONE=1)
 ifeq ($(OSX_BUILD),1)
 APP_NAME ?= SM64EX FPV
@@ -1149,7 +1220,7 @@ app: $(EXE)
 	@sh mac/bundle_app.sh "$(EXE)" "$(APP_BUNDLE)" "$(APP_NAME)" "$(APP_VERSION)" "$(firstword $(APP_ICON))"
 endif
 
-.PHONY: all clean distclean default diff test load libultra res app
+.PHONY: all clean distclean default diff test load libultra res app vpk
 .PRECIOUS: $(BUILD_DIR)/bin/%.elf $(SOUND_BIN_DIR)/%.ctl $(SOUND_BIN_DIR)/%.tbl $(SOUND_SAMPLE_TABLES) $(SOUND_BIN_DIR)/%.s $(BUILD_DIR)/%
 .DELETE_ON_ERROR:
 

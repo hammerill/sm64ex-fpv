@@ -18,7 +18,9 @@
 
 #define GL_GLEXT_PROTOTYPES 1
 #include <SDL2/SDL.h>
-#ifdef USE_GLES
+#ifdef TARGET_VITA
+# include <vitaGL.h> // VitaSDK's OpenGL (ES)
+#elif defined(USE_GLES)
 # include <SDL2/SDL_opengles2.h>
 #else
 # include <SDL2/SDL_opengl.h>
@@ -27,12 +29,15 @@
 #include "gfx_fpv_gl.h"
 
 // libfpv's video feed renderer for GL 2 contexts (docs/renderers): the analog noise, digital
-// breakup and the camera's resolution and aspect the player turns on in F8 > Camera
-#if defined(TARGET_WEB) || defined(USE_GLES)
-# define FPV_VIDEO_GL2_GLES
+// breakup and the camera's resolution and aspect the player turns on in F8 > Camera. Not on the
+// PS Vita: its GPU cannot run them (libfpv offers no video feed there).
+#ifndef TARGET_VITA
+# if defined(TARGET_WEB) || defined(USE_GLES)
+#  define FPV_VIDEO_GL2_GLES
+# endif
+# define FPV_VIDEO_GL2_IMPLEMENTATION
+# include "fpv_video_gl2.h"
 #endif
-#define FPV_VIDEO_GL2_IMPLEMENTATION
-#include "fpv_video_gl2.h"
 
 #ifdef TARGET_WEB
 # define GLSL_HEADER "#version 100\nprecision highp float;\n" // WebGL 2 always has highp
@@ -139,6 +144,21 @@ static const char *sUiFs = GLSL_HEADER
 static const char *sPostVs = GLSL_HEADER
     "attribute vec2 aPos; varying vec2 uv;\n"
     "void main() { uv = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }\n";
+#ifdef TARGET_VITA
+// the lens only: no noise (two hashes per pixel); the signal lost after a blast is black
+static const char *sPostFs = GLSL_HEADER
+    "varying vec2 uv; uniform sampler2D scene; uniform vec2 k; uniform float zoom; uniform float aspect;\n"
+    "uniform float lost;\n"
+    "void main() {\n"
+    "  vec2 scale = vec2(aspect, 1.0) / (0.5 * sqrt(aspect * aspect + 1.0));\n"
+    "  vec2 c = (uv - 0.5) * scale;\n"
+    "  float r2 = dot(c, c);\n"
+    "  vec2 d = c * (1.0 + k.x * r2 + k.y * r2 * r2) / zoom;\n"
+    "  vec2 suv = d / scale + 0.5;\n"
+    "  vec3 col = (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0) ? vec3(0.0) : texture2D(scene, suv).rgb;\n"
+    "  gl_FragColor = vec4(col * (1.0 - lost), 1.0);\n"
+    "}\n";
+#else
 static const char *sPostFs = GLSL_HEADER
     "varying vec2 uv; uniform sampler2D scene; uniform vec2 k; uniform float zoom; uniform float aspect;\n"
     "uniform float noise; uniform float breakup; uniform float time; uniform float analog; uniform float lost;\n"
@@ -160,6 +180,7 @@ static const char *sPostFs = GLSL_HEADER
     "  col = mix(col, vec3(hash(floor(uv * vec2(320.0, 240.0)) + fract(time) * 91.0) * 0.5), lost);\n"
     "  gl_FragColor = vec4(col, 1.0);\n"
     "}\n";
+#endif
 
 static bool sInited;
 static GLuint sUiProg, sPostProg, sUiVbo, sUiIbo, sPostVbo, sSceneTex;
@@ -234,12 +255,71 @@ static void capture_scene(int width, int height) {
     glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
 }
 
+#ifdef TARGET_VITA
+static GLuint sSceneFbo, sSceneDepth;
+static int sFboW, sFboH;
+static bool sSceneInFbo;
+
+void gfx_fpv_gl_scene_begin(int width, int height) {
+    if (width <= 0 || height <= 0) return;
+    struct SavedState st;
+    save_state(&st);
+    init();
+    if (!sSceneFbo) {
+        glGenFramebuffers(1, &sSceneFbo);
+        glGenRenderbuffers(1, &sSceneDepth);
+    }
+    if (width != sFboW || height != sFboH) {
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, sSceneTex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, width, height, 0, GL_RGB, GL_UNSIGNED_BYTE, NULL);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glBindRenderbuffer(GL_RENDERBUFFER, sSceneDepth);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, width, height);
+        glBindFramebuffer(GL_FRAMEBUFFER, sSceneFbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, sSceneTex, 0);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, sSceneDepth);
+        sFboW = width;
+        sFboH = height;
+        sSceneW = width; // capture_scene must not resize the texture under the framebuffer
+        sSceneH = height;
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, sSceneFbo);
+    sSceneInFbo = true;
+    restore_state(&st);
+}
+
+// back to the screen, the scene now in sSceneTex; its depth cleared for the HUD that follows
+static bool scene_to_screen(void) {
+    if (!sSceneInFbo) return false;
+    sSceneInFbo = false;
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDisable(GL_SCISSOR_TEST);
+    glDepthMask(GL_TRUE);
+    glClear(GL_DEPTH_BUFFER_BIT);
+    return true;
+}
+
+void gfx_fpv_gl_scene_flush(int width, int height) {
+    if (sSceneInFbo) gfx_fpv_gl_postprocess(width, height, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+}
+#endif
+
 void gfx_fpv_gl_postprocess(int width, int height, float k1, float k2, float zoom, float noise,
                             float breakup, float analog, float lost, float time) {
     if (width <= 0 || height <= 0) return;
     struct SavedState st;
     save_state(&st);
     init();
+#ifdef TARGET_VITA
+    if (scene_to_screen()) {
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, sSceneTex);
+    } else
+#endif
     capture_scene(width, height);
 
     glDisable(GL_SCISSOR_TEST);
@@ -270,12 +350,18 @@ void gfx_fpv_gl_postprocess(int width, int height, float k1, float k2, float zoo
     restore_state(&st);
 }
 
+#ifndef TARGET_VITA
 static void video_osd(void *user, const fpv_draw_data *data, int width, int height) {
     (void) user;
     gfx_fpv_gl_draw(data, width, height);
 }
+#endif
 
 bool gfx_fpv_gl_video(const fpv_frame *frame, int width, int height) {
+#ifdef TARGET_VITA
+    (void) frame, (void) width, (void) height;
+    return false;
+#else
     static fpv_video_gl2 video;
     static int state; // 0 not tried, 1 ready, -1 failed
     if (width <= 0 || height <= 0) return false;
@@ -292,6 +378,7 @@ bool gfx_fpv_gl_video(const fpv_frame *frame, int width, int height) {
     }
     restore_state(&st);
     return state > 0;
+#endif
 }
 
 static GLuint font_texture(uint64_t id) {

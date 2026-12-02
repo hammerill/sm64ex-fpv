@@ -55,6 +55,30 @@ unsigned int configMusicVolume = MAX_VOLUME;
 unsigned int configSfxVolume = MAX_VOLUME;
 unsigned int configEnvVolume = MAX_VOLUME;
 
+#ifdef TARGET_VITA
+// PS Vita: its buttons through SDL's gamepad (any bind slot takes a gamepad button). Cross A,
+// Circle and Square B, L the Z trigger, R the R trigger, Triangle L, the right stick the C buttons;
+// FPV drone: Select launches and lands, the D-pad as on a desktop gamepad
+unsigned int configKeyA[MAX_BINDS]          = { VK_INVALID, 0x1000,     VK_INVALID };
+unsigned int configKeyB[MAX_BINDS]          = { 0x1001,     0x1002,     VK_INVALID };
+unsigned int configKeyStart[MAX_BINDS]      = { VK_INVALID, 0x1006,     VK_INVALID };
+unsigned int configKeyL[MAX_BINDS]          = { VK_INVALID, 0x1003,     VK_INVALID };
+unsigned int configKeyR[MAX_BINDS]          = { VK_INVALID, 0x100A,     VK_INVALID };
+unsigned int configKeyZ[MAX_BINDS]          = { VK_INVALID, 0x1009,     VK_INVALID };
+unsigned int configKeyCUp[MAX_BINDS]        = { VK_INVALID, VK_INVALID, VK_INVALID };
+unsigned int configKeyCDown[MAX_BINDS]      = { VK_INVALID, VK_INVALID, VK_INVALID };
+unsigned int configKeyCLeft[MAX_BINDS]      = { VK_INVALID, VK_INVALID, VK_INVALID };
+unsigned int configKeyCRight[MAX_BINDS]     = { VK_INVALID, VK_INVALID, VK_INVALID };
+unsigned int configKeyStickUp[MAX_BINDS]    = { VK_INVALID, VK_INVALID, VK_INVALID };
+unsigned int configKeyStickDown[MAX_BINDS]  = { VK_INVALID, VK_INVALID, VK_INVALID };
+unsigned int configKeyStickLeft[MAX_BINDS]  = { VK_INVALID, VK_INVALID, VK_INVALID };
+unsigned int configKeyStickRight[MAX_BINDS] = { VK_INVALID, VK_INVALID, VK_INVALID };
+unsigned int configKeyFpvToggle[MAX_BINDS]  = { VK_INVALID, 0x1004,     VK_INVALID };
+unsigned int configKeyFpvReset[MAX_BINDS]   = { VK_INVALID, 0x100B,     VK_INVALID };
+unsigned int configKeyFpvCamera[MAX_BINDS]  = { VK_INVALID, 0x100E,     VK_INVALID };
+unsigned int configKeyFpvHere[MAX_BINDS]    = { VK_INVALID, 0x100C,     VK_INVALID };
+unsigned int configKeyFpvPilot[MAX_BINDS]   = { VK_INVALID, 0x100D,     VK_INVALID };
+#else
 // Keyboard mappings (VK_ values, by default keyboard/gamepad/mouse)
 unsigned int configKeyA[MAX_BINDS]          = { 0x0026,   0x1000,     0x1103     };
 unsigned int configKeyB[MAX_BINDS]          = { 0x0033,   0x1002,     0x1101     };
@@ -76,6 +100,7 @@ unsigned int configKeyFpvReset[MAX_BINDS]   = { 0x0013,   0x100B,     VK_INVALID
 unsigned int configKeyFpvCamera[MAX_BINDS]  = { 0x002F,   0x100E,     VK_INVALID };
 unsigned int configKeyFpvHere[MAX_BINDS]    = { 0x0015,   0x100C,     VK_INVALID };
 unsigned int configKeyFpvPilot[MAX_BINDS]   = { 0x0021,   0x100D,     VK_INVALID };
+#endif
 unsigned int configStickDeadzone = 16; // 16*DEADZONE_STEP=4960 (the original default deadzone)
 unsigned int configRumbleStrength = 50;
 #ifdef EXTERNAL_DATA
@@ -96,7 +121,11 @@ bool         configCameraMouse   = false;
 #endif
 bool         configSkipIntro     = 0;
 bool         configHUD           = true;
+#ifdef TARGET_VITA
+bool         configUncappedFramerate = false; // 30 fps: the CPU goes to the drone (Options turns it on)
+#else
 bool         configUncappedFramerate = true;
+#endif
 #ifdef DISCORDRPC
 bool         configDiscordRPC    = true;
 #endif

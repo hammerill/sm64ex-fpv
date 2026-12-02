@@ -285,6 +285,10 @@ static u64 now_ticks(void) {
 
 static void log_cb(UNUSED void *user, fpv_log_level level, const char *message) {
     test_log("[libfpv] %s", message);
+#ifdef TARGET_VITA
+    // no console to print to: libfpv's own messages go to the log
+    if (level >= FPV_LOG_INFO) test_log("libfpv: %s", message);
+#endif
     if (level >= FPV_LOG_INFO) {
         fprintf(stdout, "[libfpv] %s\n", message);
         fflush(stdout);
@@ -1515,7 +1519,7 @@ static void set_controls(void) {
 // so a libfpv of the other kind would fill every frame 8 bytes off from where the game reads it
 // (libfpv docs/INTEGRATION.md "Build the game for the same kind of libfpv").
 static int libfpv_kamikaze(void) {
-#if defined(TARGET_WEB) || defined(__EMSCRIPTEN__)
+#if defined(TARGET_WEB) || defined(__EMSCRIPTEN__) || defined(TARGET_VITA)
     return -1; // linked statically: the Makefile checks the kind
 #else
 #if defined(_WIN32)
@@ -1564,9 +1568,9 @@ void fpv_sm64_init(void) {
     cfg.host_name = "sm64ex-fpv";
     cfg.host_build = FPV_HOST_BUILD;
     cfg.host_url = "https://github.com/hammerill/sm64ex-fpv";
-#ifdef RAPI_GL
+#if defined(RAPI_GL) && !defined(TARGET_VITA) // the Vita's GPU cannot run the video feed
     cfg.flags |= FPV_INIT_VIDEO_FEED; // the OpenGL renderer draws the video feed (fpv_video_gl2.h)
-#else
+#elif !defined(RAPI_GL)
     cfg.flags |= FPV_INIT_NO_LENS_DISTORTION; // only the OpenGL renderer draws the fisheye
 #endif
     fpv_result res = fpv_global_init(&cfg);
@@ -2725,9 +2729,40 @@ void fpv_sm64_gfx_scene_done(int width, int height) {
 void gfx_fpv_gl_save_bmp(const char *path, int width, int height);
 #endif
 
+#ifdef TARGET_VITA
+// No keyboard: the system's on-screen keyboard (SDL shows the IME dialog) types into the overlay's
+// text fields, the Betaflight CLI above all. It opens when a field takes the focus, or on a tap on
+// the field that has it; SDL sends the text, then Enter if the player confirmed with it.
+static s32 sTextWanted, sTapped;
+static u64 sKeyboardSeen; // the last frame the keyboard was up: taps on it are not taps on the field
+
+static void vita_text_input(void) {
+    s32 wants = fpv_overlay_wants_text();
+    SDL_Window *wnd = SDL_GL_GetCurrentWindow();
+    u64 now = now_ticks();
+    if (wnd && SDL_IsScreenKeyboardShown(wnd)) sKeyboardSeen = now;
+    s32 settled = now - sKeyboardSeen > SDL_GetPerformanceFrequency() / 3;
+    if (wants && settled && (!sTextWanted || sTapped)) {
+        SDL_StartTextInput();
+        sKeyboardSeen = now;
+    }
+    sTextWanted = wants;
+    sTapped = FALSE;
+}
+#endif
+
+#ifdef TARGET_VITA
+void fpv_sm64_gfx_frame_begin(int width, int height) {
+    if (sInited && goggles_view()) gfx_fpv_gl_scene_begin(width, height);
+}
+#endif
+
 void fpv_sm64_gfx_frame_done(int width, int height) {
 #ifndef RAPI_GL
     return;
+#endif
+#ifdef TARGET_VITA
+    gfx_fpv_gl_scene_flush(width, height); // a frame that never reached the lens pass
 #endif
     if (!sInited) return;
     static u64 last;
@@ -2746,6 +2781,9 @@ void fpv_sm64_gfx_frame_done(int width, int height) {
     if (cursor != (SDL_ShowCursor(SDL_QUERY) == SDL_ENABLE)) SDL_ShowCursor(cursor ? SDL_ENABLE : SDL_DISABLE);
     fpv_overlay_set_display((float) width, (float) height, height > 900 ? (float) height / 900.0f : 1.0f);
     gfx_fpv_gl_draw(fpv_overlay_render(dt), width, height);
+#ifdef TARGET_VITA
+    vita_text_input();
+#endif
 #ifdef RAPI_GL
     // test runs: screenshots of the game camera, then at fixed points of the scripted flight
     static const float shots[] = { 2.0f, 5.5f, 7.0f, 9.0f };
@@ -2824,6 +2862,9 @@ void fpv_sm64_mouse_move(float x, float y) {
 }
 void fpv_sm64_mouse_button(int button, int down) {
     sMouseTick = now_ticks();
+#ifdef TARGET_VITA
+    if (!down) sTapped = TRUE;
+#endif
     if (sInited) fpv_overlay_mouse_button(button, down);
 }
 void fpv_sm64_mouse_wheel(float dx, float dy) {

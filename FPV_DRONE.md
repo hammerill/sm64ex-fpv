@@ -179,6 +179,44 @@ its local storage. Radios connect through the Gamepad API: move a stick so the
 browser shows it to the page. Betaflight Configurator cannot connect; the
 Betaflight CLI is in F8 > Import & CLI.
 
+### PS Vita
+
+The game, the mod and libfpv link into one homebrew executable (libfpv's
+`docs/VITA.md`), packaged as a VPK. It needs [VitaSDK](https://vitasdk.org)
+with the `vitaGL` and `sdl2_vitagl` packages (`vdpm vitaGL sdl2_vitagl`).
+Build libfpv for the Vita first, then the game with `TARGET_VITA=1`:
+
+```sh
+export VITASDK=/usr/local/vitasdk PATH=$VITASDK/bin:$PATH
+cmake -S ../libfpv -B ../libfpv/build/vita -DCMAKE_TOOLCHAIN_FILE=$VITASDK/share/vita.toolchain.cmake
+cmake --build ../libfpv/build/vita -j
+make TARGET_VITA=1 FPV_DRONE=1 -j vpk
+```
+
+`build/us_vita/sm64.us.f3dex2e.vpk` installs with VitaShell ("SM64 FPV", title
+ID `SMFP00064`). The game draws with OpenGL ES 2 through vitaGL, which compiles
+the shaders on the console: the player extracts the runtime shader compiler
+(`libshacccg.suprx`) once, as for every vitaGL game; without it the game says so
+and quits. `FPV_BF_CONFIG=<file>` is packed into the VPK.
+
+On the console:
+
+- The game runs at 30 fps by default (Options turns the uncapped framerate on),
+  with the CPU at 444 MHz. The drone's simulation runs on its own core.
+- Mario: Cross is A, Circle and Square B, L the Z trigger, R the R trigger,
+  Triangle L, the right stick the C buttons.
+- The drone: Select launches and lands, the D-pad resets (up), moves Mario to
+  the drone (down), changes the camera (right) and goes back to the pilot
+  (left), as with a gamepad on a desktop. The flight controls are the Vita's
+  own sticks and buttons, a gamepad named "PS Vita" in libfpv: set them up in
+  the drone's settings like any gamepad.
+- The drone's settings (F8 on a keyboard): put two fingers on the front screen.
+  One finger is the mouse in them; two fingers again close them. A text field
+  (the Betaflight CLI in Import & CLI) opens the Vita's keyboard; confirming
+  with Enter sends the line.
+- Files live in `ux0:data/sm64ex-fpv` (config, save, `fpv.log`) and
+  `ux0:data/libfpv` (the drone settings, shared with other libfpv games).
+
 ## Self test
 
 `SM64_FPV_TEST=<level>[,chase|los][,overlay][,dive][,clean][,pilot[=<degrees>]][,here][,far][,fview][,wind]` boots through the debug
