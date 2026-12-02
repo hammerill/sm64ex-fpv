@@ -18,5 +18,13 @@ void gfx_fpv_gl_postprocess(int width, int height, float k1, float k2, float zoo
 bool gfx_fpv_gl_video(const fpv_frame *frame, int width, int height);
 // draws libfpv draw data (positions in display_size units) over a width x height pixel framebuffer
 void gfx_fpv_gl_draw(const fpv_draw_data *data, int width, int height);
+#ifdef TARGET_VITA
+// The PS Vita: the frame's scene renders into a texture, which the lens pass then reads (vitaGL
+// copies the back buffer through the CPU, a stall and 4 MB moved every frame). Call before the
+// frame's clear; gfx_fpv_gl_postprocess goes back to the screen. scene_flush shows the scene
+// without the lens if the frame ended without that pass.
+void gfx_fpv_gl_scene_begin(int width, int height);
+void gfx_fpv_gl_scene_flush(int width, int height);
+#endif
 
 #endif

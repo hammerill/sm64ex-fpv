@@ -1823,6 +1823,9 @@ void gfx_run(Gfx *commands) {
     dropped_frame = false;
     
     double t0 = gfx_wapi->get_time();
+#if defined(FPV_DRONE) && defined(TARGET_VITA)
+    fpv_sm64_gfx_frame_begin((int) gfx_current_dimensions.width, (int) gfx_current_dimensions.height);
+#endif
     gfx_rapi->start_frame();
 #ifdef FPV_DRONE
     fpv_drone_view = fpv_sm64_camera_active();

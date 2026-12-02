@@ -6,6 +6,15 @@
 #include <emscripten/html5.h>
 #endif
 
+#ifdef TARGET_VITA
+#include <sys/stat.h>
+#include <psp2/power.h>
+#include <SDL2/SDL.h>
+// the C heap: the game's pools, libfpv (collision meshes, Betaflight, its sound's delay line) and
+// the overlay; vitaGL takes its own memory beside it
+unsigned int _newlib_heap_size_user = 192 * 1024 * 1024;
+#endif
+
 #include "sm64.h"
 
 #include "game/memory.h"
@@ -333,7 +342,30 @@ void main_func(void) {
 #endif
 }
 
+#ifdef TARGET_VITA
+// The console's clocks at their highest (444 MHz CPU, 222 MHz GPU): the drone's simulation has a
+// core of its own, the game the other. And the GLSL shaders need the runtime shader compiler,
+// which the player extracts from the system once (vitaGL loads it).
+static void vita_init(void) {
+    scePowerSetArmClockFrequency(444);
+    scePowerSetBusClockFrequency(222);
+    scePowerSetGpuClockFrequency(222);
+    scePowerSetGpuXbarClockFrequency(166);
+    SDL_SetHint(SDL_HINT_VITA_TOUCH_MOUSE_DEVICE, "0"); // the front screen is the mouse
+    struct stat st;
+    if (stat("ur0:data/external/libshacccg.suprx", &st) != 0 && stat("ur0:data/libshacccg.suprx", &st) != 0) {
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "SM64 FPV",
+            "The runtime shader compiler (libshacccg.suprx) is missing.\n\n"
+            "Extract it once with ShaRKBR33D (or a guide for vitaGL games), then start the game again.", NULL);
+        exit(1);
+    }
+}
+#endif
+
 int main(int argc, char *argv[]) {
+#ifdef TARGET_VITA
+    vita_init();
+#endif
     parse_cli_opts(argc, argv);
     main_func();
     return 0;
