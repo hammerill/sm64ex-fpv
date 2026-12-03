@@ -613,6 +613,8 @@ ifeq ($(TARGET_VITA),1)
   # VitaSDK has no sdl2-config: its pkg-config
   BACKEND_CFLAGS += $(shell $(CROSS)pkg-config --cflags sdl2)
   BACKEND_LDFLAGS += $(shell $(CROSS)pkg-config --libs sdl2)
+  # vitaGL's GLSL extensions; sdl2_vitagl's pkg-config leaves them out
+  BACKEND_LDFLAGS += -lSceShaccCgExt -ltaihen_stub
 else ifneq ($(SDL1_USED)$(SDL2_USED),00)
   ifneq ($(filter 1,$(OSX_BUILD) $(WINDOWS_BUILD)),)
     # the homebrew and official MinGW sdl2-config give include path as `.../include/SDL2` instead of `.../include`
@@ -795,7 +797,9 @@ ifeq ($(FPV_DRONE),1)
     # linked statically into the executable (libfpv docs/VITA.md); before the libraries it calls
     LIBFPV_BUILD ?= $(LIBFPV_DIR)/build/vita$(LIBFPV_SUFFIX)
     FPV_STATIC := $(LIBFPV_BUILD)/libfpv.a
-    LDFLAGS := $(FPV_STATIC) $(LDFLAGS) -lSceCtrl_stub -lSceKernelThreadMgr_stub
+    # (SceNet: the Configurator's port, opened from libfpv's overlay on the local network)
+    LDFLAGS := $(FPV_STATIC) $(LDFLAGS) -lSceCtrl_stub -lSceKernelThreadMgr_stub \
+               -lSceNet_stub -lSceNetCtl_stub -lSceSysmodule_stub
   else ifeq ($(TARGET_WEB),1)
     # linked statically into the WebAssembly module (libfpv docs/WEB.md)
     LIBFPV_BUILD ?= $(LIBFPV_DIR)/build/web$(LIBFPV_SUFFIX)
