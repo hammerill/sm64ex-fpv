@@ -1,7 +1,9 @@
 // FPV drone mode for sm64ex, built on libfpv (Betaflight in the loop).
 //
 // Mario launches the drone with the "Drone Launch" bind (F7) and stands still as its
-// pilot: the line-of-sight camera and the video link are measured from him. The
+// pilot: the line-of-sight camera and the video link are measured from him. In the
+// water he can launch it too: it starts on the bottom and he floats, sinks or drowns as
+// he would without it (no piloting pose there). The
 // "Pilot View" bind (F) gives Mario back to the player with the drone left flying
 // in the world, and F7 goes back to it (libfpv's standard keys).
 // The drone collides with the level (static surfaces exported once per area,
@@ -1703,31 +1705,82 @@ static void update_drone_object(void) {
 static s32 can_deploy(struct MarioState *m) {
     if (!sInited || gMarioObject == NULL || gCurrentArea == NULL || gCurrDemoInput != NULL) return FALSE;
     if (gWarpTransition.isActive || m->health < 0x100) return FALSE;
-    if (m->action & (ACT_FLAG_AIR | ACT_FLAG_SWIMMING | ACT_FLAG_INTANGIBLE | ACT_FLAG_RIDING_SHELL
-                     | ACT_FLAG_HANGING | ACT_FLAG_ON_POLE | ACT_FLAG_METAL_WATER)) return FALSE;
+    // swimming is fine: the drone starts on the bottom (place_spawn), and with damage off it
+    // flies through water as through thick air. Metal Mario too, but not mid-jump.
+    if (m->action & (ACT_FLAG_AIR | ACT_FLAG_INTANGIBLE | ACT_FLAG_RIDING_SHELL | ACT_FLAG_HANGING
+                     | ACT_FLAG_ON_POLE)) return FALSE;
+    if (m->action == ACT_METAL_WATER_JUMP || m->action == ACT_METAL_WATER_FALLING) return FALSE;
     return TRUE;
 }
 
-// on the ground a little in front of Mario, facing where he faces
-static void place_spawn(struct MarioState *m, float pos[3], float rot[4]) {
-    f32 yaw = m->faceAngle[1] * (3.14159265f / 32768.0f);
-    f32 x = m->pos[0] + sinf(yaw) * 70.0f, z = m->pos[2] + cosf(yaw) * 70.0f;
-    struct Surface *floor;
-    f32 y = find_floor(x, m->pos[1] + 80.0f, z, &floor);
-    if (!floor || fabsf(y - m->pos[1]) > 60.0f) {
-        x = m->pos[0];
-        z = m->pos[2];
-        y = m->pos[1] + 170.0f; // over Mario's head
-    }
-    pos[0] = x;
-    pos[1] = y + 1.0f;
-    pos[2] = z;
-    // identity faces -Z; turn it to face (sin yaw, 0, cos yaw)
+// Mario holds still for the flight: the piloting pose on the ground, or in the water, where he
+// keeps the game's own swimming idle (he floats at the surface or sinks to the bottom)
+static s32 mario_piloting_action(struct MarioState *m) {
+    return m->action == ACT_FPV_PILOTING
+           || ((m->action & (ACT_FLAG_SWIMMING | ACT_FLAG_METAL_WATER)) && !(m->action & ACT_FLAG_INTANGIBLE));
+}
+
+// identity faces -Z; turn it to face (sin yaw, 0, cos yaw)
+static void quat_facing(f32 yaw, float rot[4]) {
     f32 a = (yaw + 3.14159265f) * 0.5f;
     rot[0] = 0.0f;
     rot[1] = sinf(a);
     rot[2] = 0.0f;
     rot[3] = cosf(a);
+}
+
+#define SPAWN_AHEAD 200.0f  // 2 m in front of Mario, as gtasa-fpv and rdr2-fpv do on foot
+#define SPAWN_PROBE_UP 200.0f // the ray down starts 2 m above his feet (1 m above a GTA ped's root)...
+#define SPAWN_PROBE 600.0f    // ...and reaches 4 m below them
+#define SPAWN_WALL_UP 100.0f  // the ray ahead, for a wall in the way, at his chest
+#define SPAWN_CLEARANCE 30.0f // kept from that wall: the drone's half width and a bit
+
+// how far along orig + dir the level's collision (static and moving) is, or -1
+static f32 ray_hit(f32 ox, f32 oy, f32 oz, f32 dx, f32 dy, f32 dz) {
+    Vec3f orig = { ox, oy, oz }, dir = { dx, dy, dz }, at;
+    struct Surface *hit = NULL;
+    find_surface_on_ray(orig, dir, &hit, at);
+    if (hit == NULL) return -1.0f;
+    f32 ax = at[0] - ox, ay = at[1] - oy, az = at[2] - oz;
+    return sqrtf(ax * ax + ay * ay + az * az);
+}
+
+// Where a drone starts (a launch, or a respawn once Mario has walked off), as gtasa-fpv and
+// rdr2-fpv place it: 2 m in front of Mario (short of a wall in the way), resting on whatever a
+// ray straight down from 2 m above his feet hits within 6 m, upright and facing where he faces.
+// A steep slope is fine: the drone sits on it as it is and slides or stays as the friction
+// allows. Without a hit (a drop in front), it starts at his feet' height and falls. When he
+// swims: on the bottom under that spot however deep (where he is, without a bottom).
+static void place_spawn(struct MarioState *m, float pos[3], float rot[4]) {
+    f32 yaw = m->faceAngle[1] * (3.14159265f / 32768.0f);
+    f32 fx = sinf(yaw), fz = cosf(yaw), cy = m->pos[1] + SPAWN_WALL_UP;
+    // short rays only look at the cell they start in (find_surface_on_ray): out and back again
+    f32 ahead = SPAWN_AHEAD, d;
+    if ((d = ray_hit(m->pos[0], cy, m->pos[2], fx * SPAWN_AHEAD, 0.0f, fz * SPAWN_AHEAD)) >= 0.0f && d < ahead) {
+        ahead = d;
+    }
+    if ((d = ray_hit(m->pos[0] + fx * SPAWN_AHEAD, cy, m->pos[2] + fz * SPAWN_AHEAD, -fx * SPAWN_AHEAD, 0.0f,
+                     -fz * SPAWN_AHEAD)) >= 0.0f && SPAWN_AHEAD - d < ahead) {
+        ahead = SPAWN_AHEAD - d;
+    }
+    if (ahead < SPAWN_AHEAD) ahead = ahead > SPAWN_CLEARANCE ? ahead - SPAWN_CLEARANCE : 0.0f;
+    f32 x = m->pos[0] + fx * ahead, z = m->pos[2] + fz * ahead, y;
+    if (m->action & ACT_FLAG_SWIMMING) {
+        struct Surface *floor;
+        y = find_floor(x, m->pos[1], z, &floor);
+        if (floor == NULL) y = m->pos[1];
+    } else {
+        // not on top of a bridge or platform he stands under: from just below its underside
+        struct Surface *ceil;
+        f32 top = m->pos[1] + SPAWN_PROBE_UP, c = find_ceil(x, m->pos[1] + 50.0f, z, &ceil);
+        if (ceil != NULL && c - 5.0f < top) top = c - 5.0f;
+        d = ray_hit(x, top, z, 0.0f, -SPAWN_PROBE, 0.0f);
+        y = d >= 0.0f ? top - d : m->pos[1];
+    }
+    pos[0] = x;
+    pos[1] = y + 1.0f;
+    pos[2] = z;
+    quat_facing(yaw, rot);
 }
 
 static void deploy(struct MarioState *m) {
@@ -2294,7 +2347,7 @@ static s32 move_mario_here(struct MarioState *m) {
 // within ANCHOR_STOP
 static void update_anchor(struct MarioState *m) {
     s32 was = sAnchor;
-    if (!sActive || !sHaveFrame || m->action != ACT_FPV_PILOTING || !(sPilotCfg.features & FPV_PILOT_STAND_IN)) {
+    if (!sActive || !sHaveFrame || !mario_piloting_action(m) || !(sPilotCfg.features & FPV_PILOT_STAND_IN)) {
         sAnchor = FALSE;
     } else {
         f32 dx = sFrame.position[0] - m->pos[0], dy = sFrame.position[1] - m->pos[1];
@@ -2315,7 +2368,7 @@ void fpv_sm64_anchor_begin(struct Object *obj) {
     struct Object *mario = gMarioObject;
     // his own effects (dust, splashes, the celebration star) stay with him
     if (!sAnchor || mario == NULL || obj == mario || obj->parentObj == mario
-        || gMarioState->action != ACT_FPV_PILOTING) {
+        || !mario_piloting_action(gMarioState)) {
         return;
     }
     sAnchorPos[0] = mario->oPosX, sAnchorPos[1] = mario->oPosY, sAnchorPos[2] = mario->oPosZ;

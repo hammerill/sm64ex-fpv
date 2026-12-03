@@ -16,13 +16,32 @@ timer stay.
 
 The world is at real scale (100 units per metre, so Mario is about 1.6 m tall).
 
+## Launching
+
+F7 puts the drone down 2 m in front of Mario (closer when a wall is in the
+way), facing where he faces, resting upright on whatever ground is there:
+a slope, a step up or down, the top of a moving platform. It takes the ground
+up to 2 m above his feet and down to 4 m below them (never the top of a
+bridge or platform he stands under); with nothing there, it starts at his
+feet's height and falls.
+
+He can launch it while swimming, too. It starts on the bottom under that spot,
+however deep, and Mario takes no piloting pose: the game swims him as it
+would without a drone, so he floats at the surface or, deeper down, sinks and
+loses air. If he drowns, the flight ends as when he is hurt badly. The drone
+flies under water only with F8 > Drone > "Props and motors take damage" off
+(otherwise its props are gone within a second). The stand-in works from the
+water as well. Metal Mario launches it from the bottom, but not mid-jump.
+He can't launch it in the air, hanging, on a pole or riding a shell.
+
 ## What the drone does
 
 - **Collision.** It collides with the whole level, plus moving platforms,
   doors, Whomps and anything else with a collision model. Water is no
   obstacle: the drone goes in, slowed down, and each prop under the surface
   wears away (a whole prop in about a second). Lava is a floor that burns the
-  props near it (in about half a second).
+  props near it (in about half a second). It can also start under water
+  ([Launching](#launching)).
 - **Damage.** Whatever would hurt Mario hurts the props: flames burn all four
   (about half a prop a second), the game's explosions (Bob-ombs, Bowser's
   mines) break all four within 3 m, and enemies, shots, Amps, Bubba and the
