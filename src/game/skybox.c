@@ -304,7 +304,9 @@ static Gfx *create_skybox_sphere(s8 background, s8 colorIndex, Mat4 rot, f32 fov
     const s32 vtxPerTile = (sub + 1) * (sub + 1);
     const s32 numTiles = 6 * 8;
     Vtx *verts = alloc_display_list(numTiles * vtxPerTile * sizeof(*verts));
-    Gfx *dlist = alloc_display_list((16 + numTiles * (12 + sub * sub / 2)) * sizeof(Gfx));
+    // per tile: 5 commands to load the texture, 1 to load the vertices and 1 per quad
+    // (gSP2Triangles; 2 on microcodes without G_TRI2), plus 6 before the tiles and 3 after
+    Gfx *dlist = alloc_display_list((9 + numTiles * (6 + 2 * sub * sub)) * sizeof(Gfx));
     Mtx *proj = alloc_display_list(sizeof(*proj));
     Mtx *view = alloc_display_list(sizeof(*view));
     Gfx *g = dlist;
@@ -334,10 +336,7 @@ static Gfx *create_skybox_sphere(s8 background, s8 colorIndex, Mat4 rot, f32 fov
 
     for (s32 row = 1; row <= 6; row++) {
         for (s32 col = 0; col < 8; col++) {
-            // the top row is never on screen in the original and holds no usable sky:
-            // cap the zenith with the top texel line of the row below
-            s32 cap = row == 1;
-            s32 tileIndex = (cap ? 2 : row) * SKYBOX_COLS + col;
+            s32 tileIndex = row * SKYBOX_COLS + col;
             const u8 *const texture =
                 (*(SkyboxTexture *) segmented_to_virtual(sSkyboxTextures[background]))[tileIndex];
             Vtx *v = verts;
@@ -349,7 +348,7 @@ static Gfx *create_skybox_sphere(s8 background, s8 colorIndex, Mat4 rot, f32 fov
                     f32 ce = cosf(elev);
                     make_vertex(v, i * (sub + 1) + j, ce * sinf(yaw) * SKYBOX_SPHERE_RADIUS,
                                 sinf(elev) * SKYBOX_SPHERE_RADIUS, ce * cosf(yaw) * SKYBOX_SPHERE_RADIUS,
-                                (31 << 5) * j / sub, cap ? 0 : (31 << 5) * i / sub, r, gr, b, 255);
+                                (31 << 5) * j / sub, (31 << 5) * i / sub, r, gr, b, 255);
                 }
             }
             verts += vtxPerTile;
