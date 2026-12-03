@@ -214,6 +214,13 @@ On the console:
   One finger is the mouse in them; two fingers again close them. A text field
   (the Betaflight CLI in Import & CLI) opens the Vita's keyboard; confirming
   with Enter sends the line.
+- Betaflight Configurator over Wi-Fi: in the drone's settings, Configurator
+  tab, press "Open the port on the local network". On a computer on the same
+  network, relay localhost to the address it shows
+  (`websocat -E -b ws-l:127.0.0.1:5761 ws://<Vita's IP>:5761`, which runs in
+  WSL too), then connect app.betaflight.com to `ws://localhost:5761`: a secure
+  page may only connect to its own computer. Details in libfpv's
+  `docs/VITA.md`, "Betaflight Configurator".
 - Files live in `ux0:data/sm64ex-fpv` (config, save, `fpv.log`) and
   `ux0:data/libfpv` (the drone settings, shared with other libfpv games).
 
