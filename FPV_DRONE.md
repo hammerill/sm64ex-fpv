@@ -242,6 +242,11 @@ On the console:
   `docs/VITA.md`, "Betaflight Configurator".
 - Files live in `ux0:data/sm64ex-fpv` (config, save, `fpv.log`) and
   `ux0:data/libfpv` (the drone settings, shared with other libfpv games).
+  To fly with your PC setup, copy the PC's libfpv folder (e.g.
+  `%APPDATA%\libfpv`) to `ux0:data/libfpv` with the PC game closed: every
+  quad's Betaflight configuration and the drone settings come along. Copy
+  `ux0:data/libfpv` back to a PC, any PC, to take the Vita's changes there
+  (libfpv's `docs/VITA.md`, "Moving a configuration between a desktop and the Vita").
 
 ## Self test
 
