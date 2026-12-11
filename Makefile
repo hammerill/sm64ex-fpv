@@ -770,7 +770,9 @@ else ifeq ($(TARGET_VITA),1)
   # -q keeps the relocations vita-elf-create needs
   # pthread whole: libstdc++ only refers to it weakly (std::condition_variable,
   # std::call_once), which pulls nothing from a static library
-  LDFLAGS := -Wl,-q $(OPT_FLAGS) $(BACKEND_LDFLAGS) -lScePower_stub -lSceAppMgr_stub -Wl,--whole-archive -lpthread -Wl,--no-whole-archive -lm
+  # headroom: room for vita-elf-create's tables after the code, which
+  # otherwise fit or not depending on the code's size (libfpv docs/VITA.md)
+  LDFLAGS := -Wl,-q -Wl,--defsym=__sce_headroom=0x4000 $(OPT_FLAGS) $(BACKEND_LDFLAGS) -lScePower_stub -lSceAppMgr_stub -Wl,--whole-archive -lpthread -Wl,--no-whole-archive -lm
 
 else ifeq ($(OSX_BUILD),1)
   LDFLAGS := -lm $(PLATFORM_LDFLAGS) $(BACKEND_LDFLAGS) -lpthread
