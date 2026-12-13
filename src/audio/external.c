@@ -13,6 +13,9 @@
 #include "seq_ids.h"
 #include "dialog_ids.h"
 #include "level_table.h"
+#ifdef FPV_DRONE
+#include "pc/fpv/fpv_world.h"
+#endif
 
 #ifdef VERSION_EU
 #define EU_FLOAT(x) x ## f
@@ -782,6 +785,9 @@ void create_next_audio_buffer(s16 *samples, u32 num_samples) {
 #endif
 
 void play_sound(s32 soundBits, f32 *pos) {
+#ifdef FPV_DRONE
+    fpv_world_sound(soundBits, pos); // for the flight's recording (pc/fpv/fpv_world.c)
+#endif
     sSoundRequests[sSoundRequestCount].soundBits = soundBits;
     sSoundRequests[sSoundRequestCount].position = pos;
     sSoundRequestCount++;

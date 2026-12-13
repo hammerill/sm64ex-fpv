@@ -74,7 +74,6 @@
 #define gfx_fpv_gl_postprocess(...)
 #define gfx_fpv_gl_draw(...)
 #define gfx_fpv_gl_video(...) 0
-#define gfx_fpv_gl_action(...) 0
 #endif
 #include "fpv_sm64.h"
 #if defined(__has_include)
@@ -102,8 +101,8 @@ u32 attack_object(struct Object *o, s32 interaction);
 #define MAT_NONE 2
 
 // CAM_FPV shows frame.camera: the goggles, or in a replay the camera the player picked for it
-// (the goggles, an action camera or a free camera). CAM_ACTION: the action camera, live too.
-enum CamMode { CAM_FPV, CAM_CHASE, CAM_LOS, CAM_ACTION, CAM_COUNT };
+// (the goggles or the free camera)
+enum CamMode { CAM_FPV, CAM_CHASE, CAM_LOS, CAM_COUNT };
 // buttons in the overlay's Fly tab (F8), the same as the drone binds
 enum OverlayAction { ACTION_TOGGLE = 1, ACTION_RESET, ACTION_CAMERA, ACTION_HERE, ACTION_PILOT };
 // the same actions as game controls the pilot can put on the radio (F8 > Radio > "Set up game
@@ -162,6 +161,7 @@ static s32 sReplay;              // a replay plays (not a ghost): the game is he
 static s32 sWorldStatus = -1;    // fpv_world_replay's answer this game frame (-1: no replay)
 static s32 sAfterReplay;         // the frames were a replay's: no sweep from where it ended
 static s32 sMouseLook;           // the replay's free camera has the mouse (relative mode)
+static s32 sReplayFromPilot;     // the replay started in the pilot view: back to it at its end
 static struct Object *sGhostObj; // the ghost (F8 > Replay > "Fly with it")
 static Mat4 sGhostMtx;
 
@@ -224,8 +224,8 @@ static s32 sTestFviewStep;
 static s32 sTestBowser; // kamikaze builds, in a Bowser arena: blast him where he stands until he's down
 static s32 sTestZombie; // ...starting from a Bowser left fighting with no health
 static s32 sTestReplay; // save the first flight at 9.5 s and replay it (slow motion for a moment), then go on
+static s32 sTestReplayPilot; // replay=pilot: start it from the pilot view
 static s32 sTestReplayStep; // 0 not yet, 1 asked to play, 2 playing, 3 over
-static s32 sTestReplayAction; // replay=action: through the action camera
 static s32 sTestGhost;        // the second flight flies with the first as a ghost
 static s32 sTestReplayTries;
 static double sTestShotSim[4]; // the live screenshots' sim_time: the replay's are taken at the same moments
@@ -1525,16 +1525,11 @@ static void choose_data_dir(char *dir, size_t size, s32 *fresh) {
 }
 
 #ifdef FPV_BF_CONFIG
-// the build's Betaflight `diff all`, imported once per data dir so the player's later edits are kept
-static void import_bf_config(const char *dataDir) {
-    char marker[SYS_MAX_PATH];
-    snprintf(marker, sizeof(marker), "%s/bf_config_imported", dataDir);
-    FILE *f = fopen(marker, "rb");
-    if (f) {
-        fclose(f);
-        return;
-    }
-    f = fopen(FPV_BF_CONFIG, "rb");
+// The build's Betaflight `diff all` (web builds: libfpv's web demo's, pilot name and all): every
+// new drone configuration starts from it, and one the player resets in F8 > Drone, as in libfpv's
+// standalone example. Configurations that exist already, and the player's edits, are kept.
+static void set_default_bf_config(void) {
+    FILE *f = fopen(FPV_BF_CONFIG, "rb");
     if (!f) {
         test_log("Betaflight config %s not found", FPV_BF_CONFIG);
         return;
@@ -1542,16 +1537,11 @@ static void import_bf_config(const char *dataDir) {
     fseek(f, 0, SEEK_END);
     long size = ftell(f);
     fseek(f, 0, SEEK_SET);
-    char *diff = malloc(size + 1);
+    char *diff = size >= 0 ? malloc(size + 1) : NULL;
     if (diff) {
         diff[fread(diff, 1, size, f)] = '\0';
-        if (fpv_import_betaflight_diff(diff, NULL) == FPV_OK) {
-            FILE *m = fopen(marker, "wb");
-            if (m) fclose(m);
-            test_log("imported Betaflight config %s", FPV_BF_CONFIG);
-        } else {
-            test_log("Betaflight config %s: %s", FPV_BF_CONFIG, fpv_last_error());
-        }
+        fpv_set_default_betaflight_diff(diff); // libfpv copies it
+        test_log("Betaflight config %s: the default for new drones", FPV_BF_CONFIG);
         free(diff);
     }
     fclose(f);
@@ -1639,6 +1629,9 @@ void fpv_sm64_init(void) {
 #elif !defined(RAPI_GL)
     cfg.flags |= FPV_INIT_NO_LENS_DISTORTION; // only the OpenGL renderer draws the fisheye
 #endif
+#ifdef FPV_BF_CONFIG
+    set_default_bf_config(); // before init: the drone init creates starts from it too
+#endif
     fpv_result res = fpv_global_init(&cfg);
     if (res != FPV_OK) {
         fprintf(stderr, "fpv: libfpv init failed: %s\n", fpv_last_error());
@@ -1647,10 +1640,6 @@ void fpv_sm64_init(void) {
     }
     test_log("libfpv %s ready, data dir %s, build %s", fpv_version_string(), dir, FPV_HOST_BUILD);
     fpv_world_init(FPV_HOST_BUILD); // the level in the flight recordings
-#ifdef FPV_BF_CONFIG
-    // only for a new pilot: a shared folder already holds the tune they fly in other games
-    if (freshData) import_bf_config(dir);
-#endif
     // Mario stands in at the drone and plays the piloting pose; the player can turn either off
     // and change the distances in F8 > Fly > Pilot
     fpv_pilot_set_support(FPV_PILOT_STAND_IN | FPV_PILOT_POSE, ANCHOR_START, ANCHOR_STOP);
@@ -1687,7 +1676,7 @@ void fpv_sm64_init(void) {
         sTestBowser = strstr(test, "bowser") != NULL;
         sTestZombie = strstr(test, "zombie") != NULL;
         sTestReplay = strstr(test, "replay") != NULL;
-        sTestReplayAction = strstr(test, "replay=action") != NULL;
+        sTestReplayPilot = strstr(test, "replay=pilot") != NULL;
         sTestGhost = strstr(test, "ghost") != NULL;
         if (sTestPilot) sTestCam = CAM_CHASE; // no lens pass or OSD
         if (sTestPilot && strstr(test, "pilot=")) sTestPilotYaw = atof(strstr(test, "pilot=") + 6) * (3.14159265f / 180.0f);
@@ -1758,9 +1747,8 @@ static void update_drone_object(void) {
     // geo_process_object consumes and clears throwMatrix every frame
     sDroneObj->header.gfx.throwMatrix = &sDroneMtx;
     vec3f_set(sDroneObj->header.gfx.scale, 0.1f, 0.1f, 0.1f);
-    // on board: hidden in the FPV and action cameras, shown to a replay's free camera
-    s32 hidden = !sPilotView
-                 && (sCamMode == CAM_ACTION || (sCamMode == CAM_FPV && sFrame.camera_kind != FPV_CAMERA_FREE));
+    // on board: hidden in the FPV camera, shown to a replay's free camera
+    s32 hidden = !sPilotView && sCamMode == CAM_FPV && sFrame.camera_kind != FPV_CAMERA_FREE;
 #ifdef LIBFPV_KAMIKAZE
     hidden = hidden || sBoom != BOOM_NONE || (sFrame.flags & FPV_DRONE_DETONATED); // blown up
 #endif
@@ -1937,6 +1925,7 @@ static void replay_over(void) {
 
 static void recall(void) {
     if (!sActive) return;
+    sReplayFromPilot = FALSE;
     // a replay ends with the drone: its world goes first, the objects are the live ones again
     if (sReplay) fpv_replay_stop();
     replay_over();
@@ -2013,16 +2002,6 @@ static s32 goggles_view(void) {
     return sCamMode == CAM_FPV && sFrame.camera_kind == FPV_CAMERA_FPV;
 }
 
-// an action camera's clean picture is on screen: the action camera view, or a replay seen
-// through the action camera the player picked in F8 > Replay
-static s32 action_view(void) {
-    if (!fpv_sm64_camera_active()) return FALSE;
-#ifdef LIBFPV_KAMIKAZE
-    if (sBoom != BOOM_NONE) return FALSE;
-#endif
-    return sCamMode == CAM_ACTION || (sCamMode == CAM_FPV && sFrame.camera_kind == FPV_CAMERA_ACTION);
-}
-
 s32 fpv_sm64_osd_visible(void) {
     return goggles_view();
 }
@@ -2032,8 +2011,6 @@ s32 fpv_sm64_ui_hidden(void) {
     // a lost feed: only the static (libfpv blanks the OSD)
     if (goggles_view() && sBoom == BOOM_SIGNAL_LOST) return TRUE;
 #endif
-    // an action camera records the picture alone, with no game UI over it
-    if (action_view()) return TRUE;
     return fpv_sm64_osd_visible() && (sFrame.flags & FPV_DRONE_OSD_DISABLED);
 }
 
@@ -2117,11 +2094,9 @@ static u32 test_census(s32 *objects) {
 
 static void test_replay_start(void) {
     if (!sTestReplay || sTestDeploys != 1 || sTestTime < 9.5f || sTestReplayStep > 1) return;
-    if (sTestReplayAction && sTestReplayStep == 0) {
-        fpv_replay_options o;
-        fpv_replay_options_defaults(&o);
-        o.camera = FPV_CAMERA_ACTION;
-        fpv_replay_set_options(&o);
+    if (sTestReplayPilot && !sPilotView && sTestReplayStep == 0) {
+        to_pilot(); // as a player opening F8 > Replay from Mario's camera
+        sPilotKeyHeld = FALSE;
     }
     char *path = NULL;
     fpv_result saved = fpv_record_save(&path);
@@ -2158,10 +2133,10 @@ static void test_replay_update(void) {
         s32 ring = 0;
         struct GraphNode *n = gObjParentGraphNode.children;
         if (n) do { ring++; } while ((n = n->next) != gObjParentGraphNode.children && ring < 2000);
-        test_log("test replay: t %.2f sim %.3f speed %.2f flags 0x%x kind %u world %d, %d objects drawn, coins %d (hud %d), mario action 0x%x radio %d, drone %.0f %.0f %.0f",
+        test_log("test replay: t %.2f sim %.3f speed %.2f flags 0x%x kind %u world %d, %d objects drawn, coins %d (hud %d), mario action 0x%x radio %d, drone %.0f %.0f %.0f, pilot view %d, sounds %u",
                  rs.time, sFrame.sim_time, rs.speed, sFrame.flags, sFrame.camera_kind, sWorldStatus, ring,
                  gMarioState->numCoins, gHudDisplay.coins, gMarioState->action, fpv_sm64_radio_object() != NULL,
-                 sFrame.position[0], sFrame.position[1], sFrame.position[2]);
+                 sFrame.position[0], sFrame.position[1], sFrame.position[2], sPilotView, fpv_world_replay_sounds());
     }
     if ((sTestShotSim[3] > 0.0 && sFrame.sim_time >= sTestShotSim[3] + 0.3) || frames > 30 * 30) {
         test_log("test replay: stopping at %.2f s", rs.time);
@@ -2321,7 +2296,7 @@ static u16 overlay_actions(void) {
                                               : sPilotView ? "Back to the drone" : "Recall the drone");
         fpv_overlay_set_action(ACTION_PILOT, sActive && !sPilotView ? "Back to Mario, the drone left flying" : NULL);
         fpv_overlay_set_action(ACTION_RESET, sActive ? "Repair and respawn the drone" : NULL);
-        fpv_overlay_set_action(ACTION_CAMERA, sActive && !sPilotView ? "Camera: FPV / chase / line of sight / action" : NULL);
+        fpv_overlay_set_action(ACTION_CAMERA, sActive && !sPilotView ? "Camera: FPV / chase / line of sight" : NULL);
         fpv_overlay_set_action(ACTION_HERE, sActive ? "Recall the drone and move Mario under it" : NULL);
     }
     u16 pressed = 0;
@@ -2366,7 +2341,6 @@ static fpv_view current_view(void) {
     if (sBoom == BOOM_SIGNAL_LOST) return FPV_VIEW_FPV;
     if (sBoom == BOOM_CUTSCENE) return FPV_VIEW_CHASE; // an outside camera on the blast
 #endif
-    // the action camera is heard on board, as the FPV one
     return sCamMode == CAM_CHASE ? FPV_VIEW_CHASE : sCamMode == CAM_LOS ? FPV_VIEW_LOS : FPV_VIEW_FPV;
 }
 
@@ -2612,6 +2586,11 @@ s32 fpv_sm64_replay_frozen(void) {
     }
     if (!playing && sReplay) {
         replay_over();
+        if (sReplayFromPilot && sActive) {
+            sPilotView = TRUE; // where the player was when it started
+            test_log("replay over: back to the pilot view");
+        }
+        sReplayFromPilot = FALSE;
         if (sTestReplay) {
             s32 objects;
             u32 census = test_census(&objects);
@@ -2622,6 +2601,14 @@ s32 fpv_sm64_replay_frozen(void) {
     }
     if (playing && !sReplay) {
         test_log("replay: the game held, the level as recorded");
+        // started from the pilot view (F8 > Replay works anywhere): the game's camera on a held
+        // world is a still picture the player can't leave, so the drone's view, as F7 gives it
+        sReplayFromPilot = sPilotView;
+        if (sPilotView) {
+            sPilotView = FALSE;
+            fpv_audio_set_listener(NULL, NULL);
+            test_log("replay: from the pilot view, the drone's view");
+        }
         if (sTestReplay) {
             // at a game frame's start, as the census after it is taken
             s32 objects;
@@ -2994,7 +2981,6 @@ static const fpv_camera *active_camera(void) {
     switch (sCamMode) {
         case CAM_CHASE: return &sFrame.chase_camera;
         case CAM_LOS: return &sFrame.los_camera;
-        case CAM_ACTION: return &sFrame.action_camera;
         default: return &sFrame.camera;
     }
 }
@@ -3068,8 +3054,6 @@ static s32 video_feed_view(void) {
 // edges show the FOV the player chose (docs/INTEGRATION.md in libfpv)
 static f32 camera_fov(const fpv_camera *c) {
     f32 fov = c->fov_y_degrees;
-    // an action camera's lens (fpv_action_gl2.h) takes the scene at its FOV and the window's aspect
-    if (action_view()) return fov;
     // the camera's own aspect, with bars: libfpv's widening is exact
     if (c == &sFrame.camera && video_feed_view() && (sFrame.video_feed.flags & FPV_VIDEO_FEED_RESOLUTION)) return fov;
     float aspect = gfx_current_dimensions.height ? (float) gfx_current_dimensions.width / (float) gfx_current_dimensions.height : 0.0f;
@@ -3113,18 +3097,6 @@ void fpv_sm64_gfx_scene_done(int width, int height) {
 #ifndef RAPI_GL
     return;
 #endif
-    if (action_view()) {
-        // clean and stabilized: the action camera's lens and motion blur (libfpv's
-        // fpv_action_gl2.h), or the lens alone where that can't run
-        const fpv_camera *c = active_camera();
-        const float *blur = sFrame.action_blur;
-        if (blur[0] == 0.0f && blur[1] == 0.0f && blur[2] == 0.0f && blur[3] == 0.0f) blur = NULL; // an older libfpv
-        if (!gfx_fpv_gl_action(c, blur, width, height)) {
-            gfx_fpv_gl_postprocess(width, height, c->distortion_k1, c->distortion_k2, c->distortion_zoom, 0.0f, 0.0f,
-                                   0.0f, 0.0f, sTime);
-        }
-        return;
-    }
     if (!goggles_view()) return;
     // the goggles as libfpv's video feed draws them, the OSD included (an analog OSD goes into
     // the signal and gets its noise); the game's HUD still comes on top
@@ -3173,7 +3145,7 @@ static void vita_text_input(void) {
 
 #ifdef TARGET_VITA
 void fpv_sm64_gfx_frame_begin(int width, int height) {
-    if (sInited && (goggles_view() || action_view())) gfx_fpv_gl_scene_begin(width, height);
+    if (sInited && goggles_view()) gfx_fpv_gl_scene_begin(width, height);
 }
 #endif
 

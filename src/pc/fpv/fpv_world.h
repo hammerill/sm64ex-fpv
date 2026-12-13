@@ -3,7 +3,8 @@
 
 // The world in libfpv's flight recordings (libfpv docs/INTEGRATION.md, "Replays"): every game
 // frame of a live flight hands libfpv what the game draws (each object's model, pose,
-// animation and look, Mario's body, the water levels and the HUD) with fpv_record_host_data.
+// animation and look, Mario's body, the water levels, the HUD and the sound effects it starts)
+// with fpv_record_host_data.
 // While a replay plays, the game's logic holds still and the scene graph draws that recorded
 // world instead of the live one, which comes back untouched when the replay stops.
 
@@ -14,6 +15,10 @@
 // once, after fpv_global_init: `build` names this build (recordings of another one keep
 // their objects' poses but not their animations)
 void fpv_world_init(const char *build);
+
+// play_sound: a sound effect the game starts, recorded with the next snapshot (a replay
+// starts it again from what made it)
+void fpv_world_sound(s32 soundBits, f32 *pos);
 
 // a live game frame of the flight, after its logic and before the next fpv_drone_tick.
 // radio: the radio is drawn in Mario's hands
@@ -35,6 +40,8 @@ void fpv_world_replay_end(void);
 s32 fpv_world_replaying(void);
 // in a replay: the radio was drawn in Mario's hands
 s32 fpv_world_replay_radio(void);
+// the sounds replays have started (the self test)
+u32 fpv_world_replay_sounds(void);
 // the level (course) name for the flights list
 const char *fpv_world_level_name(s16 level);
 

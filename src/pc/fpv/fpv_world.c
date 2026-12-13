@@ -1,5 +1,5 @@
 // The world in libfpv's flight recordings: SM64's own state that a replay needs to show the
-// level as it was during the flight (libfpv docs/INTEGRATION.md, "Replays", point 4).
+// level as it was during the flight (libfpv docs/INTEGRATION.md, "Replays", point 3).
 //
 // Recording. Every live game frame of a flight (fpv_world_record, before the next
 // fpv_drone_tick stamps it) hands libfpv one snapshot of what the scene graph draws, with
@@ -7,14 +7,17 @@
 // position, angles, scale, animation and frame, anim state and opacity, the matrix it is
 // thrown with, and the whole field block of the few models whose geo functions read more),
 // Mario's body (action, animation, cap, eyes, hands, torso and head, what he holds), the
-// water levels and the HUD. A few kilobytes a game frame; libfpv packs them with zstd.
+// water levels, the HUD and the sound effects the game started (play_sound: which sound, and
+// the object it follows or where it was). A few kilobytes a game frame; libfpv packs them with
+// zstd.
 //
 // Replay. While a replay plays the game's logic is held (level_update.c skips it) and, once
 // per game frame, fpv_world_replay copies the live object pool, Mario and the HUD aside and
 // turns the pool's slots into the recorded objects ("puppets"): the scene graph's object list
 // then holds them (and the live drone), so the level draws as it was, frame interpolation and
-// all. Slow motion blends the recorded game frames. fpv_world_replay_end puts the live world
-// back exactly as it was.
+// all. Slow motion blends the recorded game frames. Each recorded game frame the replay moves on
+// to starts its sounds again, from the puppet of the object that made them (not on a seek or
+// while paused). fpv_world_replay_end puts the live world back exactly as it was.
 //
 // Models are the level's model ids (gLoadedGraphNodes), so the world shows only in the level
 // and area it was flown in. Object animations are pointers into the game's own data, stored
@@ -42,6 +45,8 @@
 #include "game/object_list_processor.h"
 #include "level_table.h"
 #include "behavior_data.h"
+#include "audio/external.h"
+#include "audio_defines.h"
 #include "fpv_world.h"
 
 extern struct GraphNode gObjParentGraphNode;
@@ -52,12 +57,20 @@ extern const struct Animation *const heave_ho_seg5_anims_0501534C[];
 extern const struct Animation *const piranha_plant_seg6_anims_0601C31C[];
 
 #define WORLD_TAG 0x534D5731u // 'SMW1', fpv_record_host_data's tag
-#define WORLD_VERSION 1
+#define WORLD_VERSION 2       // 2: the sounds; 1 is still read (no sounds)
 #define WORLD_MAX 65536       // fpv_record_host_data's limit
 #define MAX_REGIONS 32        // water boxes (gEnvironmentRegions)
 #define MODEL_COUNT 256
 #define NO_SLOT 0xFFFF
 #define GAME_FRAME (1.0 / 30.0)
+
+// sounds: at most this many a game frame, and each snapshot repeats those of the game frames
+// before it (a replay in fast forward moves on by up to 4 at a time)
+#define MAX_SOUNDS 32
+#define SOUND_FRAMES 4
+// a sound's position: where it was (relative to the camera, as the game gives it), and the
+// object it follows (NO_SLOT: none) or the screen's centre (S_CENTRE: menus, jingles)
+#define S_CENTRE 0x01
 
 // a snapshot's flags
 #define W_MARIO 0x0001 // Mario's record follows the header
@@ -87,6 +100,13 @@ struct WObj {
     const u8 *raw;
 };
 
+struct WSound {
+    s32 bits;
+    u16 slot;
+    u8 flags, age; // age: game frames before the snapshot's (0: its own)
+    f32 pos[3];
+};
+
 struct WSnap {
     u8 buf[WORLD_MAX];
     u32 size;
@@ -102,6 +122,8 @@ struct WSnap {
     u32 marioAction;
     struct MarioBodyState body;
     u16 heldSlot;
+    u8 soundCount;
+    struct WSound sound[MAX_SOUNDS * SOUND_FRAMES];
     u16 count;
     struct WObj obj[OBJECT_POOL_CAPACITY];
 };
@@ -117,6 +139,10 @@ static u8 sOut[WORLD_MAX];
 static u32 sOutSize;
 static s32 sOutFull;
 static u32 sSeq;
+// the sounds the game started since the last snapshot, and those of the snapshots before
+static struct WSound sSounds[SOUND_FRAMES][MAX_SOUNDS];
+static u8 sSoundCount[SOUND_FRAMES];
+static u32 sSoundTimer[MAX_SOUNDS]; // gGlobalTimer when each of this snapshot's was started
 // each slot's object, to tell a new one from the one before (no blend between them)
 static const BehaviorScript *sSlotBhv[OBJECT_POOL_CAPACITY];
 static s32 sSlotTimer[OBJECT_POOL_CAPACITY];
@@ -316,6 +342,34 @@ static void record_object(struct Object *o, s32 slot, u16 model, s32 isMario) {
     if (bits & OB_RAW) put(o->rawData.asU32, sizeof(o->rawData.asU32));
 }
 
+static s32 sOn; // a replay plays (its world set aside): below
+
+// play_sound (audio/external.c): a sound the game starts, for the next snapshot
+void fpv_world_sound(s32 bits, f32 *pos) {
+    if (!sInited || sOn || pos == NULL) return;
+    // the mod's own clicks and buzzes (launch, recall, the view): not the world's
+    if (bits == SOUND_MENU_CAMERA_BUZZ || bits == SOUND_MENU_CHANGE_SELECT || bits == SOUND_MENU_CLICK_FILE_SELECT
+        || bits == SOUND_MENU_CAMERA_ZOOM_IN || bits == SOUND_MENU_CAMERA_ZOOM_OUT) {
+        return;
+    }
+    u16 slot = NO_SLOT;
+    const u8 *p = (const u8 *) pos, *pool = (const u8 *) gObjectPool;
+    if (p >= pool && p < pool + sizeof(struct Object) * OBJECT_POOL_CAPACITY) {
+        slot = (u16) ((p - pool) / sizeof(struct Object));
+        // the drone and the ghost (models of their own): libfpv's recorded impacts make their sounds
+        struct GraphNode *node = gObjectPool[slot].header.gfx.sharedChild;
+        if (node != NULL && model_of(slot, node) == NO_SLOT) return;
+    }
+    if (sSoundCount[0] >= MAX_SOUNDS) return;
+    sSoundTimer[sSoundCount[0]] = gGlobalTimer;
+    struct WSound *w = &sSounds[0][sSoundCount[0]++];
+    w->bits = bits;
+    w->slot = slot;
+    w->flags = pos == gDefaultSoundArgs ? S_CENTRE : 0;
+    w->age = 0;
+    memcpy(w->pos, pos, sizeof(w->pos));
+}
+
 void fpv_world_record(double simTime, s32 radio) {
     if (!sInited || gCurrentArea == NULL || gLoadedGraphNodes == NULL) return;
     struct MarioState *m = gMarioState;
@@ -367,6 +421,33 @@ void fpv_world_record(double simTime, s32 radio) {
         put(b->heldObjLastPosition, sizeof(f32) * 3);
         PUT(held);
     }
+    // the sounds of this game frame and of the ones before (a fast replay skips frames). Older
+    // ones were started while no flight was recorded (the pause menu, before the launch)
+    u8 kept = 0;
+    for (u8 i = 0; i < sSoundCount[0]; i++) {
+        if (gGlobalTimer - sSoundTimer[i] <= 1) sSounds[0][kept++] = sSounds[0][i];
+    }
+    sSoundCount[0] = kept;
+    u8 sounds = 0;
+    for (s32 a = 0; a < SOUND_FRAMES; a++) sounds += sSoundCount[a];
+    PUT(sounds);
+    for (s32 a = 0; a < SOUND_FRAMES; a++) {
+        for (u8 i = 0; i < sSoundCount[a]; i++) {
+            struct WSound *w = &sSounds[a][i];
+            u8 age = (u8) a;
+            PUT(w->bits);
+            PUT(w->slot);
+            PUT(w->flags);
+            PUT(age);
+            put(w->pos, sizeof(w->pos));
+        }
+    }
+    for (s32 a = SOUND_FRAMES - 1; a > 0; a--) {
+        memcpy(sSounds[a], sSounds[a - 1], sizeof(sSounds[a]));
+        sSoundCount[a] = sSoundCount[a - 1];
+    }
+    sSoundCount[0] = 0;
+
     u32 countAt = sOutSize;
     u16 count = 0;
     PUT(count);
@@ -401,7 +482,6 @@ static struct WSnap *sCur = NULL, *sPrev = NULL, *sNext = &sSnaps[2];
 static s16 sPrevIndex[OBJECT_POOL_CAPACITY]; // the slot's object in sPrev, -1: none
 
 // the live world, set aside while the recorded one is drawn
-static s32 sOn;    // set aside: a replay plays
 static s32 sShown; // the recorded objects are in the pool now
 static struct Object *sBackupPool;
 static struct MarioState sBackupMario;
@@ -419,6 +499,15 @@ static u32 sPupShown[OBJECT_POOL_CAPACITY]; // sFrameStamp it was last drawn
 static u32 sPupKey[OBJECT_POOL_CAPACITY];   // the recorded slot, its generation and model
 static u16 sAssigned[OBJECT_POOL_CAPACITY]; // a recorded slot's pool slot, when not its own
 static u32 sClaimed[OBJECT_POOL_CAPACITY], sWanted[OBJECT_POOL_CAPACITY], sReserved[OBJECT_POOL_CAPACITY];
+static u16 sShownIn[OBJECT_POOL_CAPACITY];   // a recorded slot's pool slot this frame...
+static u32 sShownStamp[OBJECT_POOL_CAPACITY]; // ...when this is sFrameStamp
+// the sounds: the last recorded game frame whose sounds were started, and where the ones
+// without an object to follow are heard from (the audio engine keeps reading the position)
+static u32 sSoundSeq;
+static s32 sSoundSeqValid;
+static f32 sSoundPos[MAX_SOUNDS * SOUND_FRAMES][3];
+static u32 sSoundPosNext;
+static u32 sSoundsPlayed; // all a replay started, for the self test
 
 static s32 get(const u8 **p, const u8 *end, void *out, u32 n) {
     if ((u32) (end - *p) < n) return FALSE;
@@ -431,7 +520,7 @@ static s32 get(const u8 **p, const u8 *end, void *out, u32 n) {
 static s32 parse(struct WSnap *s) {
     const u8 *p = s->buf, *end = s->buf + s->size;
     u16 version;
-    if (!GET(version) || version != WORLD_VERSION) return FALSE;
+    if (!GET(version) || version < 1 || version > WORLD_VERSION) return FALSE;
     if (!GET(s->fingerprint) || !GET(s->seq) || !GET(s->simTime) || !GET(s->level) || !GET(s->area) || !GET(s->flags)
         || !get(&p, end, s->hud, sizeof(s->hud)) || !GET(s->regionCount)) {
         return FALSE;
@@ -451,6 +540,16 @@ static s32 parse(struct WSnap *s) {
             return FALSE;
         }
         b->action = s->marioAction;
+    }
+    s->soundCount = 0;
+    if (version >= 2) {
+        if (!GET(s->soundCount) || s->soundCount > MAX_SOUNDS * SOUND_FRAMES) return FALSE;
+        for (u8 i = 0; i < s->soundCount; i++) {
+            struct WSound *w = &s->sound[i];
+            if (!GET(w->bits) || !GET(w->slot) || !GET(w->flags) || !GET(w->age) || !get(&p, end, w->pos, sizeof(w->pos))) {
+                return FALSE;
+            }
+        }
     }
     if (!GET(s->count) || s->count > OBJECT_POOL_CAPACITY) return FALSE;
     for (u16 i = 0; i < s->count; i++) {
@@ -516,6 +615,7 @@ static s32 begin(void) {
     sCur = sPrev = NULL;
     sOn = TRUE;
     sShown = FALSE;
+    sSoundSeqValid = FALSE; // the first frame shown starts no sounds: they began before it
     sRadio = FALSE;
     return TRUE;
 }
@@ -666,6 +766,8 @@ static void show(f32 t, struct Object **keep) {
         u16 ps = pool_slot(w, marioSlot);
         if (ps == NO_SLOT) continue;
         sClaimed[ps] = sFrameStamp;
+        sShownIn[w->slot] = ps;
+        sShownStamp[w->slot] = sFrameStamp;
         if (w->slot == s->heldSlot) heldPool = ps;
         struct Object *o = &gObjectPool[ps];
         struct GraphNodeObject *g = &o->header.gfx;
@@ -771,6 +873,38 @@ static void show(f32 t, struct Object **keep) {
     sShown = TRUE;
 }
 
+// The sounds of the recorded game frames the replay has just moved on to (up to SOUND_FRAMES at
+// once, in fast forward); none on a seek, a jump back or while it holds on one frame
+static void play_sounds(void) {
+    struct WSnap *s = sCur;
+    u32 moved = s->seq - sSoundSeq;
+    s32 play = sSoundSeqValid && moved >= 1 && moved <= SOUND_FRAMES;
+    sSoundSeq = s->seq;
+    sSoundSeqValid = TRUE;
+    if (!play) return;
+    for (u8 i = 0; i < s->soundCount; i++) {
+        const struct WSound *w = &s->sound[i];
+        if (w->age >= moved) continue; // started already, with the frame it was recorded in
+        f32 *pos;
+        if (w->flags & S_CENTRE) {
+            pos = gDefaultSoundArgs;
+        } else if (w->slot < OBJECT_POOL_CAPACITY && sShownStamp[w->slot] == sFrameStamp) {
+            // from the object drawn there: it follows it, as live
+            pos = gObjectPool[sShownIn[w->slot]].header.gfx.cameraToObject;
+        } else {
+            // where it was (an object gone with its sound: a coin collected, an enemy defeated)
+            pos = sSoundPos[sSoundPosNext++ % (MAX_SOUNDS * SOUND_FRAMES)];
+            memcpy(pos, w->pos, sizeof(w->pos));
+        }
+        play_sound(w->bits, pos);
+        sSoundsPlayed++;
+    }
+}
+
+u32 fpv_world_replay_sounds(void) {
+    return sSoundsPlayed;
+}
+
 s32 fpv_world_replay(double simTime, float speed, struct Object **keep) {
     if (!sInited) return FPV_WORLD_NONE;
     if (!sOn && !begin()) return FPV_WORLD_NONE;
@@ -793,6 +927,7 @@ s32 fpv_world_replay(double simTime, float speed, struct Object **keep) {
         t = f < 0.0 ? 0.0f : f > 1.0 ? 1.0f : (f32) f;
     }
     show(t, keep);
+    play_sounds();
     return FPV_WORLD_SHOWN;
 }
 
