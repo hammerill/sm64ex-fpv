@@ -1620,7 +1620,9 @@ void fpv_sm64_init(void) {
     cfg.data_dir = dir;
     cfg.coords = fpv_coords_preset(FPV_COORDS_Y_UP_RIGHT_HANDED, UNITS_PER_METER);
     cfg.log = log_cb;
-    // F8 > About names this build next to libfpv's, for bug reports
+    // F8 > About names this build next to libfpv's, for bug reports;
+    // the short name is also the recordings folder
+    cfg.host_title = "libfpv for Super Mario 64";
     cfg.host_name = "sm64ex-fpv";
     cfg.host_build = FPV_HOST_BUILD;
     cfg.host_url = "https://github.com/hammerill/sm64ex-fpv";
