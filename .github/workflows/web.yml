@@ -59,6 +59,11 @@ jobs:
           make TARGET_WEB=1 FPV_DRONE=1 FPV_KAMIKAZE=0 -j"$(nproc)"
           mkdir -p build/site
           cp build/us_web/sm64.us.f3dex2e.html build/site/index.html
+          # Ackee analytics, only on the deployed page (web/shell.html stays
+          # tracker-free for local builds and forks). The VPS's Ackee nginx
+          # conf allows this origin for CORS.
+          sed -i 's|</body>|<script async src="https://ackee.hammerill.com/tracker.js" data-ackee-server="https://ackee.hammerill.com" data-ackee-domain-id="d2db6702-1dc7-461c-830c-f59cc2dbbf85" data-ackee-opts='"'"'{ "detailed": true }'"'"'></script>\n</body>|' build/site/index.html
+          grep -q 'data-ackee-domain-id' build/site/index.html
           cp build/us_web/sm64.us.f3dex2e.js build/us_web/sm64.us.f3dex2e.wasm build/site/
           cp ../libfpv/LICENSE build/site/libfpv.LICENSE.txt
 
