@@ -17,6 +17,10 @@ void fpv_sm64_shutdown(void);
 void fpv_sm64_filter_pad(OSContPad *pad);
 // level_update (PLAY_MODE_NORMAL), once per game frame
 void fpv_sm64_update(void);
+// level_update, first in a game frame of PLAY_MODE_NORMAL: a flight replay plays (libfpv's
+// F8 > Replay), so the game's logic holds still this frame; fpv_sm64_update then draws the
+// level as it was recorded. The live world is back once it returns FALSE again.
+s32 fpv_sm64_replay_frozen(void);
 // pc_main, before drawing each displayed frame: simulates the flight up to now
 void fpv_sm64_frame_tick(void);
 // surface_load
@@ -80,7 +84,8 @@ void fpv_sm64_wind_gust(struct Object *obj, f32 relX, f32 relY, f32 relZ);
 // window events (keys forwarded as libfpv key codes, see libfpv.h fpv_key)
 void fpv_sm64_key(int fpvKey, int down);
 s32 fpv_sm64_wants_keys(void);
-void fpv_sm64_mouse_move(float x, float y);
+// x, y: the pointer; dx, dy: its motion, which turns a replay's free camera while it has the mouse
+void fpv_sm64_mouse_move(float x, float y, float dx, float dy);
 void fpv_sm64_mouse_button(int button, int down);
 void fpv_sm64_mouse_wheel(float dx, float dy);
 void fpv_sm64_text(const char *utf8);

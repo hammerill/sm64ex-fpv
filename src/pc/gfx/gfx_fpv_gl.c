@@ -37,6 +37,12 @@
 # endif
 # define FPV_VIDEO_GL2_IMPLEMENTATION
 # include "fpv_video_gl2.h"
+// and the action camera's (a replay's, or the live action camera view): its lens and motion blur
+# if defined(TARGET_WEB) || defined(USE_GLES)
+#  define FPV_ACTION_GL2_GLES
+# endif
+# define FPV_ACTION_GL2_IMPLEMENTATION
+# include "fpv_action_gl2.h"
 #endif
 
 #ifdef TARGET_WEB
@@ -375,6 +381,31 @@ bool gfx_fpv_gl_video(const fpv_frame *frame, int width, int height) {
     if (state > 0) {
         capture_scene(width, height);
         fpv_video_gl2_draw(&video, frame, sSceneTex, width, height, width, height, video_osd, NULL);
+    }
+    restore_state(&st);
+    return state > 0;
+#endif
+}
+
+bool gfx_fpv_gl_action(const fpv_camera *camera, const float blur[4], int width, int height) {
+#ifdef TARGET_VITA
+    (void) camera, (void) blur, (void) width, (void) height;
+    return false; // the lens alone (gfx_fpv_gl_postprocess)
+#else
+    static fpv_action_gl2 action;
+    static int state; // 0 not tried, 1 ready, -1 failed
+    if (width <= 0 || height <= 0) return false;
+    struct SavedState st;
+    save_state(&st);
+    init();
+    if (state == 0) {
+        state = fpv_action_gl2_init(&action) ? 1 : -1;
+        if (state < 0) fprintf(stderr, "fpv: the action camera renderer failed, drawing the lens only\n");
+    }
+    if (state > 0) {
+        capture_scene(width, height);
+        glViewport(0, 0, width, height);
+        fpv_action_gl2_draw(&action, camera, blur, sSceneTex, width, height);
     }
     restore_state(&st);
     return state > 0;

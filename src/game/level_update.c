@@ -973,6 +973,14 @@ void basic_update(UNUSED s16 *arg) {
 int gPressedStart = 0;
 
 s32 play_mode_normal(void) {
+#ifdef FPV_DRONE
+    if (fpv_sm64_replay_frozen()) {
+        // a flight replay plays: no game logic, no warps, no pause; the level is drawn as it was
+        // recorded and comes back as it was when the replay stops (libfpv docs/INTEGRATION.md)
+        fpv_sm64_update();
+        return 0;
+    }
+#endif
     if (gCurrDemoInput != NULL) {
         print_intro_text();
         if (gPlayer1Controller->buttonPressed & END_DEMO) {

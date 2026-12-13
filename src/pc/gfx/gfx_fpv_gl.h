@@ -16,6 +16,10 @@ void gfx_fpv_gl_postprocess(int width, int height, float k1, float k2, float zoo
 // lens, the analog noise or digital breakup and the camera's resolution and aspect, and the OSD;
 // false (nothing drawn) when the renderer can't run
 bool gfx_fpv_gl_video(const fpv_frame *frame, int width, int height);
+// an action camera's clean picture (libfpv's fpv_action_gl2.h): the back buffer through its lens
+// and its motion blur (frame.action_blur, NULL: none); false (nothing drawn) when the renderer
+// can't run
+bool gfx_fpv_gl_action(const fpv_camera *camera, const float blur[4], int width, int height);
 // draws libfpv draw data (positions in display_size units) over a width x height pixel framebuffer
 void gfx_fpv_gl_draw(const fpv_draw_data *data, int width, int height);
 #ifdef TARGET_VITA

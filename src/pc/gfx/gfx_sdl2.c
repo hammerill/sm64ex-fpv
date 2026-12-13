@@ -307,7 +307,7 @@ static void gfx_sdl_handle_events(void) {
                 fpv_sm64_text(event.text.text);
                 break;
             case SDL_MOUSEMOTION:
-                fpv_sm64_mouse_move(event.motion.x, event.motion.y);
+                fpv_sm64_mouse_move(event.motion.x, event.motion.y, event.motion.xrel, event.motion.yrel);
                 break;
             case SDL_MOUSEBUTTONDOWN:
             case SDL_MOUSEBUTTONUP:

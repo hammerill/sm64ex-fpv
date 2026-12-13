@@ -83,6 +83,18 @@ He can't launch it in the air, hanging, on a pole or riding a shell.
 - **Recall.** The drone is recalled when Mario is hurt badly, dies, starts a
   cutscene (not in the pilot view, where he goes through doors and reads signs),
   or the level or area changes.
+- **Replays.** Every flight is recorded with the course around it: every
+  object drawn near the drone (enemies, coins, platforms, Bowser, what Mario
+  holds), Mario himself, the HUD, water levels. F8 > Replay plays it back
+  through the goggles, an action camera or a free camera (W A S D and the
+  mouse), in slow motion if you like. Meanwhile the game is held: nothing
+  moves, gets hurt or collected, Start does nothing, and the live world comes
+  back exactly as it was when the replay ends. F or F7 (from the pilot view)
+  watches the replayed drone from Mario's camera, V cycles the views, F7 in a
+  drone view stops the replay, and R and Y just buzz. A flight flown in another course plays over an empty sky, and
+  says so; one recorded by a different build of the game plays without its
+  objects' animations. "Fly with it" races the recorded flight as a
+  translucent ghost drone.
 - **GPS.** Mario is the GPS home point, so the OSD's home arrow and home
   distance (enable them in the Configurator's OSD tab) always lead back to him.
 
@@ -93,7 +105,7 @@ He can't launch it in the air, hanging, on a pole or riding a shell.
 | Launch / recall the drone, back to it after F | F7 | Back / Select |
 | Back to Mario, the drone left flying (pilot view) | F | D-pad left |
 | Repair and respawn (in front of Mario after F) | R | D-pad up |
-| Camera: FPV / chase / line of sight | V | D-pad right |
+| Camera: FPV / chase / line of sight / action camera | V | D-pad right |
 | Recall the drone and move Mario under it | Y | D-pad down |
 | libfpv overlay (radio setup, presets, rates, camera, Betaflight CLI) | F8 | |
 | Pause | Space (Start) | Start |
@@ -250,7 +262,7 @@ On the console:
 
 ## Self test
 
-`SM64_FPV_TEST=<level>[,chase|los][,overlay][,dive][,clean][,pilot[=<degrees>]][,here][,far][,fview][,wind]` boots through the debug
+`SM64_FPV_TEST=<level>[,chase|los][,overlay][,dive][,clean][,pilot[=<degrees>]][,here][,far][,fview][,wind][,replay[=action]][,ghost]` boots through the debug
 level select into a level (9 = Bob-omb Battlefield, 12 = Jolly Roger Bay). It
 then deploys the drone, flies a scripted autopilot through a coin line and a
 Goomba, recalls the drone and deploys it again. It writes telemetry to `fpv.log`
@@ -261,11 +273,19 @@ a drone camera, from in front of him or `<degrees>` around him.
 `fview` presses Pilot View 3 s into the first flight and Drone Launch (back to
 the drone) at 6 s, logging Mario's action and the view. Test flights are in
 still air unless `wind` gives them the level's breeze. `far`
-moves the first drone 30 m out after 2 s and logs the stand-in.
+moves the first drone 30 m out after 2 s and logs the stand-in. `replay`
+saves the first flight at 9.5 s and replays it (through the action camera
+with `replay=action`), with a moment of slow motion, writes
+`fpv_shot_replay*.bmp` at the moments of the live screenshots and logs
+whether the live world came back unchanged. `ghost` flies the second flight
+with the first as a ghost and writes `fpv_shot_ghost.bmp`. Point
+`LIBFPV_DATA_DIR` at a scratch folder to keep test flights out of your
+recordings.
 
 ## How it hooks the game
 
-All new code is in `src/pc/fpv/fpv_sm64.c` and `src/pc/gfx/gfx_fpv_gl.c`.
+All new code is in `src/pc/fpv/fpv_sm64.c`, `src/pc/fpv/fpv_world.c` and
+`src/pc/gfx/gfx_fpv_gl.c`.
 Changes to existing files are guarded by `#ifdef FPV_DRONE`:
 
 - **Camera.** `rendering_graph_node.c` takes the full camera orientation from
@@ -298,6 +318,13 @@ Changes to existing files are guarded by `#ifdef FPV_DRONE`:
   only while the radio is in use, and Mario leaves it in the pilot view.
 - **Wind.** `cur_obj_spawn_strong_wind_particles` reports the Fwooshes' and the
   snowman's gusts.
+- **Replays.** `fpv_world.c` records the drawn objects, Mario and the HUD as
+  libfpv host data each game frame. While a replay plays, `play_mode_normal`
+  in `level_update.c` skips the game's update; the object pool is backed up,
+  the recorded objects are drawn in its slots (blended between game frames in
+  slow motion), and the backup is put back when it ends. The action camera
+  is drawn by libfpv's `fpv_action_gl2.h` in `gfx_fpv_gl.c`, and
+  `gfx_sdl2.c` passes relative mouse motion for the free camera.
 - **Framerate.** `pc_main.c` runs a game frame every 33 ms and calls
   `fpv_sm64_frame_tick` before each displayed frame. `rendering_graph_node.c`
   takes the drone camera live when it blends a frame, moves the drone model to

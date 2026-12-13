@@ -39,6 +39,7 @@
 #include "sm64.h"
 #include "types.h"
 #include "audio/external.h"
+#include "engine/geo_layout.h"
 #include "engine/graph_node.h"
 #include "engine/math_util.h"
 #include "engine/surface_collision.h"
@@ -65,12 +66,15 @@
 #include "pc/platform.h"
 #include "pc/controller/controller_api.h"
 #include "pc/gfx/gfx_pc.h"
+#include "game/print.h"
+#include "fpv_world.h"
 #ifdef RAPI_GL
 #include "pc/gfx/gfx_fpv_gl.h"
 #else
 #define gfx_fpv_gl_postprocess(...)
 #define gfx_fpv_gl_draw(...)
 #define gfx_fpv_gl_video(...) 0
+#define gfx_fpv_gl_action(...) 0
 #endif
 #include "fpv_sm64.h"
 #if defined(__has_include)
@@ -97,7 +101,9 @@ u32 attack_object(struct Object *o, s32 interaction);
 #define MAT_LAVA 1
 #define MAT_NONE 2
 
-enum CamMode { CAM_FPV, CAM_CHASE, CAM_LOS, CAM_COUNT };
+// CAM_FPV shows frame.camera: the goggles, or in a replay the camera the player picked for it
+// (the goggles, an action camera or a free camera). CAM_ACTION: the action camera, live too.
+enum CamMode { CAM_FPV, CAM_CHASE, CAM_LOS, CAM_ACTION, CAM_COUNT };
 // buttons in the overlay's Fly tab (F8), the same as the drone binds
 enum OverlayAction { ACTION_TOGGLE = 1, ACTION_RESET, ACTION_CAMERA, ACTION_HERE, ACTION_PILOT };
 // the same actions as game controls the pilot can put on the radio (F8 > Radio > "Set up game
@@ -149,6 +155,15 @@ static s32 sPilotKeyHeld;        // the bind that opened it is still down: Mario
 static fpv_pilot_config sPilotCfg; // the player's stand-in and pose choices, read every game frame
 static s32 sReportedView = -1;   // the fpv_view libfpv was last told
 static Vec3f sPilotFeet;         // the pilot position libfpv was last given
+
+// Replays (F8 > Replay, libfpv docs/INTEGRATION.md#replays): while one plays the game's logic
+// holds still and the level is drawn as it was recorded (fpv_world.c)
+static s32 sReplay;              // a replay plays (not a ghost): the game is held
+static s32 sWorldStatus = -1;    // fpv_world_replay's answer this game frame (-1: no replay)
+static s32 sAfterReplay;         // the frames were a replay's: no sweep from where it ended
+static s32 sMouseLook;           // the replay's free camera has the mouse (relative mode)
+static struct Object *sGhostObj; // the ghost (F8 > Replay > "Fly with it")
+static Mat4 sGhostMtx;
 
 static s32 sAnchor;              // the stand-in follows the drone this game frame
 static s32 sAnchored;            // Mario's object is at the drone now (inside cur_obj_update)
@@ -208,6 +223,13 @@ static s32 sTestFview;     // press the pilot view bind at 3 s of the first flig
 static s32 sTestFviewStep;
 static s32 sTestBowser; // kamikaze builds, in a Bowser arena: blast him where he stands until he's down
 static s32 sTestZombie; // ...starting from a Bowser left fighting with no health
+static s32 sTestReplay; // save the first flight at 9.5 s and replay it (slow motion for a moment), then go on
+static s32 sTestReplayStep; // 0 not yet, 1 asked to play, 2 playing, 3 over
+static s32 sTestReplayAction; // replay=action: through the action camera
+static s32 sTestGhost;        // the second flight flies with the first as a ghost
+static s32 sTestReplayTries;
+static double sTestShotSim[4]; // the live screenshots' sim_time: the replay's are taken at the same moments
+static u32 sTestCensus;        // the live world when the replay began
 
 static void test_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 struct fpv_camera;
@@ -301,12 +323,20 @@ static void log_cb(UNUSED void *user, fpv_log_level level, const char *message) 
 // Vertices are in millimetres (the object is drawn at scale 0.1), forward is -Z.
 
 #define MAX_BOXES 12
-static Vtx sBodyVtx[MAX_BOXES * 24];
-static Gfx sBodyGfx[MAX_BOXES * 8 + 8];
-static struct GraphNodeGenerated sBodyNode, sPropNode;
-static float sPropAngle[4];
-static float sMotorMm[4][3];
-static float sPropRadiusMm = 64.0f;
+// a drone's geometry: the live one's, or the ghost's (a recorded flight flying with it, F8 >
+// Replay > "Fly with it"), drawn see-through and tinted from its own quad's motor layout
+struct DroneModel {
+    Vtx bodyVtx[MAX_BOXES * 24];
+    Gfx bodyGfx[MAX_BOXES * 8 + 12];
+    Vtx motorVtx[4 * 24];
+    Gfx motorGfx[4 * 8 + 12];
+    float motorMm[4][3];
+    float propRadiusMm;
+};
+static struct DroneModel sModel, sGhostModel;
+static struct GraphNodeGenerated sBodyNode, sPropNode, sGhostBodyNode, sGhostPropNode;
+static float sPropAngle[4], sGhostPropAngle[4];
+#define GHOST_ALPHA 110
 
 static void set_vtx(Vtx *v, float x, float y, float z, const u8 *col, float shade) {
     v->v.ob[0] = (s16) x;
@@ -343,119 +373,116 @@ static void build_box(Vtx *v, float cx, float cy, float cz, float hx, float hy, 
     }
 }
 
-static void build_drone_model(const fpv_frame *f) {
+// flat shaded boxes; the ghost's are tinted and see-through (its nodes are on the transparent layer)
+static void begin_shading(Gfx **g, s32 ghost) {
+    gDPPipeSync((*g)++);
+    gSPClearGeometryMode((*g)++, G_LIGHTING | G_CULL_BACK);
+    gSPTexture((*g)++, 0xFFFF, 0xFFFF, 0, G_TX_RENDERTILE, G_OFF);
+    if (ghost) {
+        gDPSetCombineLERP((*g)++, SHADE, 0, ENVIRONMENT, 0, SHADE, 0, ENVIRONMENT, 0, SHADE, 0, ENVIRONMENT, 0, SHADE, 0,
+                          ENVIRONMENT, 0);
+        gDPSetEnvColor((*g)++, 170, 220, 255, GHOST_ALPHA);
+    } else {
+        gDPSetCombineMode((*g)++, G_CC_SHADE, G_CC_SHADE);
+    }
+}
+
+static void boxes_gfx(Gfx *g, Vtx *v, int n, s32 ghost) {
+    begin_shading(&g, ghost);
+    for (int b = 0; b < n; b++) {
+        gSPVertex(g++, &v[24 * b], 24, 0);
+        for (int face = 0; face < 6; face++) {
+            int o = face * 4;
+            gSP2Triangles(g++, o, o + 1, o + 2, 0, o, o + 2, o + 3, 0);
+        }
+    }
+    gSPSetGeometryMode(g++, G_LIGHTING | G_CULL_BACK);
+    gSPEndDisplayList(g++);
+}
+
+// motors: their positions in the drone's body, host units
+static void build_drone_model(struct DroneModel *dm, const float motors[4][3], s32 ghost) {
     static const u8 carbon[3] = { 40, 40, 46 };
     static const u8 red[3] = { 220, 30, 30 };
     static const u8 white[3] = { 235, 235, 235 };
     static const u8 orange[3] = { 255, 140, 20 };
     static const u8 black[3] = { 10, 10, 10 };
     static const u8 gold[3] = { 250, 200, 40 };
+    static const u8 metal[3] = { 175, 175, 190 };
     int n = 0;
     float maxR = 0.0f;
 
     for (int i = 0; i < 4; i++) {
-        for (int k = 0; k < 3; k++) sMotorMm[i][k] = f->motors[i].position[k] * 10.0f; // host units -> mm
-        float r = sqrtf(sMotorMm[i][0] * sMotorMm[i][0] + sMotorMm[i][2] * sMotorMm[i][2]);
+        for (int k = 0; k < 3; k++) dm->motorMm[i][k] = motors[i][k] * 10.0f; // host units -> mm
+        float r = sqrtf(dm->motorMm[i][0] * dm->motorMm[i][0] + dm->motorMm[i][2] * dm->motorMm[i][2]);
         if (r > maxR) maxR = r;
     }
     if (maxR < 30.0f) { // presets always have motors, but stay drawable
         for (int i = 0; i < 4; i++) {
-            sMotorMm[i][0] = (i & 1) ? 80.0f : -80.0f;
-            sMotorMm[i][1] = 0.0f;
-            sMotorMm[i][2] = (i & 2) ? 80.0f : -80.0f;
+            dm->motorMm[i][0] = (i & 1) ? 80.0f : -80.0f;
+            dm->motorMm[i][1] = 0.0f;
+            dm->motorMm[i][2] = (i & 2) ? 80.0f : -80.0f;
         }
         maxR = 113.0f;
     }
     // props a bit shorter than half the motor spacing
-    sPropRadiusMm = maxR * 0.62f;
+    dm->propRadiusMm = maxR * 0.62f;
 
     // arms
     for (int i = 0; i < 4; i++) {
-        float mx = sMotorMm[i][0], mz = sMotorMm[i][2];
+        float mx = dm->motorMm[i][0], mz = dm->motorMm[i][2];
         float len = sqrtf(mx * mx + mz * mz);
-        build_box(&sBodyVtx[24 * n++], mx * 0.5f, 0.0f, mz * 0.5f, 7.0f, 2.5f, len * 0.5f, atan2f(mx, mz), carbon);
+        build_box(&dm->bodyVtx[24 * n++], mx * 0.5f, 0.0f, mz * 0.5f, 7.0f, 2.5f, len * 0.5f, atan2f(mx, mz), carbon);
     }
     // centre plates and stack
-    build_box(&sBodyVtx[24 * n++], 0.0f, 12.0f, 0.0f, 22.0f, 12.0f, 45.0f, 0.0f, carbon);
+    build_box(&dm->bodyVtx[24 * n++], 0.0f, 12.0f, 0.0f, 22.0f, 12.0f, 45.0f, 0.0f, carbon);
     // battery strapped on top, Mario red with a white band
-    build_box(&sBodyVtx[24 * n++], 0.0f, 37.0f, 8.0f, 18.0f, 13.0f, 36.0f, 0.0f, red);
-    build_box(&sBodyVtx[24 * n++], 0.0f, 37.0f, 8.0f, 18.5f, 13.5f, 5.0f, 0.0f, white);
+    build_box(&dm->bodyVtx[24 * n++], 0.0f, 37.0f, 8.0f, 18.0f, 13.0f, 36.0f, 0.0f, red);
+    build_box(&dm->bodyVtx[24 * n++], 0.0f, 37.0f, 8.0f, 18.5f, 13.5f, 5.0f, 0.0f, white);
     // FPV camera (orange) with lens at the front (-Z), and a gold VTX antenna at the back
-    build_box(&sBodyVtx[24 * n++], 0.0f, 16.0f, -44.0f, 10.0f, 10.0f, 9.0f, 0.0f, orange);
-    build_box(&sBodyVtx[24 * n++], 0.0f, 16.0f, -55.0f, 6.0f, 6.0f, 3.0f, 0.0f, black);
-    build_box(&sBodyVtx[24 * n++], 0.0f, 30.0f, 52.0f, 3.0f, 22.0f, 3.0f, 0.0f, gold);
+    build_box(&dm->bodyVtx[24 * n++], 0.0f, 16.0f, -44.0f, 10.0f, 10.0f, 9.0f, 0.0f, orange);
+    build_box(&dm->bodyVtx[24 * n++], 0.0f, 16.0f, -55.0f, 6.0f, 6.0f, 3.0f, 0.0f, black);
+    build_box(&dm->bodyVtx[24 * n++], 0.0f, 30.0f, 52.0f, 3.0f, 22.0f, 3.0f, 0.0f, gold);
+    boxes_gfx(dm->bodyGfx, dm->bodyVtx, n, ghost);
 
-    Gfx *g = sBodyGfx;
-    gDPPipeSync(g++);
-    gSPClearGeometryMode(g++, G_LIGHTING | G_CULL_BACK);
-    gSPTexture(g++, 0xFFFF, 0xFFFF, 0, G_TX_RENDERTILE, G_OFF);
-    gDPSetCombineMode(g++, G_CC_SHADE, G_CC_SHADE);
-    for (int b = 0; b < n; b++) {
-        gSPVertex(g++, &sBodyVtx[24 * b], 24, 0);
-        for (int face = 0; face < 6; face++) {
-            int o = face * 4;
-            gSP2Triangles(g++, o, o + 1, o + 2, 0, o, o + 2, o + 3, 0);
-        }
+    for (int i = 0; i < 4; i++) {
+        build_box(&dm->motorVtx[24 * i], dm->motorMm[i][0], dm->motorMm[i][1] + 9.0f, dm->motorMm[i][2], 12.0f, 9.0f,
+                  12.0f, 0.785f, metal);
     }
-    gSPSetGeometryMode(g++, G_LIGHTING | G_CULL_BACK);
-    gSPEndDisplayList(g++);
+    boxes_gfx(dm->motorGfx, dm->motorVtx, 4, ghost);
 }
 
-static Vtx sMotorVtx[4 * 24];
-static Gfx sMotorGfx[4 * 8 + 8];
+static s32 sModelBuilt, sGhostBuilt;
 
-static void build_motor_model(void) {
-    static const u8 metal[3] = { 175, 175, 190 };
-    Gfx *g = sMotorGfx;
-    for (int i = 0; i < 4; i++) {
-        build_box(&sMotorVtx[24 * i], sMotorMm[i][0], sMotorMm[i][1] + 9.0f, sMotorMm[i][2], 12.0f, 9.0f, 12.0f,
-                  0.785f, metal);
-    }
-    gDPPipeSync(g++);
-    gSPClearGeometryMode(g++, G_LIGHTING | G_CULL_BACK);
-    gSPTexture(g++, 0xFFFF, 0xFFFF, 0, G_TX_RENDERTILE, G_OFF);
-    gDPSetCombineMode(g++, G_CC_SHADE, G_CC_SHADE);
-    for (int i = 0; i < 4; i++) {
-        gSPVertex(g++, &sMotorVtx[24 * i], 24, 0);
-        for (int face = 0; face < 6; face++) {
-            int o = face * 4;
-            gSP2Triangles(g++, o, o + 1, o + 2, 0, o, o + 2, o + 3, 0);
-        }
-    }
-    gSPSetGeometryMode(g++, G_LIGHTING | G_CULL_BACK);
-    gSPEndDisplayList(g++);
-}
-
-static s32 sModelBuilt;
-
-static Gfx *geo_fpv_drone_body(s32 callContext, UNUSED struct GraphNode *node, UNUSED void *context) {
-    if (callContext != GEO_CONTEXT_RENDER || !sModelBuilt) return NULL;
+static Gfx *body_gfx(const struct DroneModel *dm) {
     Gfx *dl = alloc_display_list(3 * sizeof(Gfx));
     if (!dl) return NULL;
-    gSPDisplayList(&dl[0], sBodyGfx);
-    gSPDisplayList(&dl[1], sMotorGfx);
+    gSPDisplayList(&dl[0], dm->bodyGfx);
+    gSPDisplayList(&dl[1], dm->motorGfx);
     gSPEndDisplayList(&dl[2]);
     return dl;
 }
 
-// propellers: three blades when slow, a translucent disc when spinning
+static Gfx *geo_fpv_drone_body(s32 callContext, UNUSED struct GraphNode *node, UNUSED void *context) {
+    if (callContext != GEO_CONTEXT_RENDER || !sModelBuilt) return NULL;
+    return body_gfx(&sModel);
+}
+
+// propellers: three blades when slow, a translucent disc when spinning. rpm: signed by the
+// spin direction; broken: a bit per prop that is gone
 #define PROP_SEGMENTS 12
-static Gfx *geo_fpv_drone_props(s32 callContext, UNUSED struct GraphNode *node, UNUSED void *context) {
-    if (callContext != GEO_CONTEXT_RENDER || !sHaveFrame || !sModelBuilt) return NULL;
+static Gfx *props_gfx(const struct DroneModel *dm, const float rpm[4], u32 broken, const float angle[4], s32 ghost) {
     Vtx *v = alloc_display_list(4 * (PROP_SEGMENTS + 1) * sizeof(Vtx));
-    Gfx *dl = alloc_display_list((8 + 4 * (2 + PROP_SEGMENTS)) * sizeof(Gfx));
+    Gfx *dl = alloc_display_list((10 + 4 * (2 + PROP_SEGMENTS)) * sizeof(Gfx));
     if (!v || !dl) return NULL;
     Gfx *g = dl;
-    gDPPipeSync(g++);
-    gSPClearGeometryMode(g++, G_LIGHTING | G_CULL_BACK);
-    gSPTexture(g++, 0xFFFF, 0xFFFF, 0, G_TX_RENDERTILE, G_OFF);
-    gDPSetCombineMode(g++, G_CC_SHADE, G_CC_SHADE);
+    begin_shading(&g, ghost);
     for (int i = 0; i < 4; i++) {
-        const fpv_motor_state *m = &sFrame.motors[i];
-        if (m->flags & FPV_MOTOR_PROP_BROKEN) continue;
+        if (broken & (1u << i)) continue;
         Vtx *pv = &v[i * (PROP_SEGMENTS + 1)];
-        float cx = sMotorMm[i][0], cy = sMotorMm[i][1] + 20.0f, cz = sMotorMm[i][2];
-        float spin = fabsf(m->rpm);
+        float cx = dm->motorMm[i][0], cy = dm->motorMm[i][1] + 20.0f, cz = dm->motorMm[i][2];
+        float spin = fabsf(rpm[i]);
+        float radius = dm->propRadiusMm;
         static const u8 blur[3] = { 200, 210, 230 };
         static const u8 blade[3] = { 60, 150, 255 };
         if (spin > 1500.0f) {
@@ -465,17 +492,17 @@ static Gfx *geo_fpv_drone_props(s32 callContext, UNUSED struct GraphNode *node, 
             pv[0].v.cn[3] = a;
             for (int s = 0; s < PROP_SEGMENTS; s++) {
                 float ang = s * 6.2831853f / PROP_SEGMENTS;
-                set_vtx(&pv[1 + s], cx + cosf(ang) * sPropRadiusMm, cy, cz + sinf(ang) * sPropRadiusMm, blur, 0.9f);
+                set_vtx(&pv[1 + s], cx + cosf(ang) * radius, cy, cz + sinf(ang) * radius, blur, 0.9f);
                 pv[1 + s].v.cn[3] = a / 2;
             }
             gSPVertex(g++, pv, PROP_SEGMENTS + 1, 0);
             for (int s = 0; s < PROP_SEGMENTS; s++) gSP1Triangle(g++, 0, 1 + s, 1 + (s + 1) % PROP_SEGMENTS, 0);
         } else {
-            float a0 = sPropAngle[i];
+            float a0 = angle[i];
             set_vtx(&pv[0], cx, cy, cz, blade, 1.0f);
             for (int b = 0; b < 3; b++) {
                 float ang = a0 + b * 2.0943951f;
-                float tx = cosf(ang) * sPropRadiusMm, tz = sinf(ang) * sPropRadiusMm;
+                float tx = cosf(ang) * radius, tz = sinf(ang) * radius;
                 float sx = -sinf(ang) * 9.0f, sz = cosf(ang) * 9.0f;
                 set_vtx(&pv[1 + b * 2], cx + tx + sx, cy, cz + tz + sz, blade, 1.0f);
                 set_vtx(&pv[2 + b * 2], cx + tx - sx, cy, cz + tz - sz, blade, 0.8f);
@@ -489,16 +516,51 @@ static Gfx *geo_fpv_drone_props(s32 callContext, UNUSED struct GraphNode *node, 
     return dl;
 }
 
+static Gfx *geo_fpv_drone_props(s32 callContext, UNUSED struct GraphNode *node, UNUSED void *context) {
+    if (callContext != GEO_CONTEXT_RENDER || !sHaveFrame || !sModelBuilt) return NULL;
+    float rpm[4];
+    u32 broken = 0;
+    for (int i = 0; i < 4; i++) {
+        rpm[i] = sFrame.motors[i].rpm;
+        if (sFrame.motors[i].flags & FPV_MOTOR_PROP_BROKEN) broken |= 1u << i;
+    }
+    return props_gfx(&sModel, rpm, broken, sPropAngle, FALSE);
+}
+
+static u32 sGhostDrawn; // test log: game frames the ghost was drawn in
+static Gfx *geo_fpv_ghost_body(s32 callContext, UNUSED struct GraphNode *node, UNUSED void *context) {
+    if (callContext != GEO_CONTEXT_RENDER || !sGhostBuilt) return NULL;
+    sGhostDrawn++;
+    return body_gfx(&sGhostModel);
+}
+
+static Gfx *geo_fpv_ghost_props(s32 callContext, UNUSED struct GraphNode *node, UNUSED void *context) {
+    if (callContext != GEO_CONTEXT_RENDER || !sGhostBuilt || !sFrame.ghost.active) return NULL;
+    u32 broken = 0;
+    for (int i = 0; i < 4; i++) {
+        if (sFrame.ghost.prop_damage[i] >= 0.999f) broken |= 1u << i;
+    }
+    return props_gfx(&sGhostModel, sFrame.ghost.motor_rpm, broken, sGhostPropAngle, TRUE);
+}
+
+// the body and the props: siblings, processed together as the object's shared child
+static void init_model_nodes(struct GraphNodeGenerated *body, struct GraphNodeGenerated *props, GraphNodeFunc bodyFn,
+                             GraphNodeFunc propsFn, s32 bodyLayer) {
+    init_graph_node_generated(NULL, body, bodyFn, 0);
+    init_graph_node_generated(NULL, props, propsFn, 0);
+    body->fnNode.node.flags = (bodyLayer << 8) | GRAPH_RENDER_ACTIVE;
+    props->fnNode.node.flags = (LAYER_TRANSPARENT << 8) | GRAPH_RENDER_ACTIVE;
+    body->fnNode.node.next = &props->fnNode.node;
+    body->fnNode.node.prev = &props->fnNode.node;
+    props->fnNode.node.next = &body->fnNode.node;
+    props->fnNode.node.prev = &body->fnNode.node;
+}
+
 static void init_drone_nodes(void) {
-    init_graph_node_generated(NULL, &sBodyNode, geo_fpv_drone_body, 0);
-    init_graph_node_generated(NULL, &sPropNode, geo_fpv_drone_props, 0);
-    sBodyNode.fnNode.node.flags = (LAYER_OPAQUE << 8) | GRAPH_RENDER_ACTIVE;
-    sPropNode.fnNode.node.flags = (LAYER_TRANSPARENT << 8) | GRAPH_RENDER_ACTIVE;
-    // siblings: processed together as the object's shared child
-    sBodyNode.fnNode.node.next = &sPropNode.fnNode.node;
-    sBodyNode.fnNode.node.prev = &sPropNode.fnNode.node;
-    sPropNode.fnNode.node.next = &sBodyNode.fnNode.node;
-    sPropNode.fnNode.node.prev = &sBodyNode.fnNode.node;
+    init_model_nodes(&sBodyNode, &sPropNode, (GraphNodeFunc) geo_fpv_drone_body, (GraphNodeFunc) geo_fpv_drone_props,
+                     LAYER_OPAQUE);
+    init_model_nodes(&sGhostBodyNode, &sGhostPropNode, (GraphNodeFunc) geo_fpv_ghost_body,
+                     (GraphNodeFunc) geo_fpv_ghost_props, LAYER_TRANSPARENT);
 }
 
 // --- the pilot's radio -----------------------------------------------------------------------
@@ -594,6 +656,8 @@ s32 fpv_sm64_pilot_posed(void) {
 }
 
 struct Object *fpv_sm64_radio_object(void) {
+    // a replay draws Mario as he was recorded, the radio with him
+    if (fpv_world_replaying()) return fpv_world_replay_radio() ? &sRadioObj : NULL;
     return fpv_sm64_pilot_posed() ? &sRadioObj : NULL;
 }
 
@@ -1582,6 +1646,7 @@ void fpv_sm64_init(void) {
         return;
     }
     test_log("libfpv %s ready, data dir %s, build %s", fpv_version_string(), dir, FPV_HOST_BUILD);
+    fpv_world_init(FPV_HOST_BUILD); // the level in the flight recordings
 #ifdef FPV_BF_CONFIG
     // only for a new pilot: a shared folder already holds the tune they fly in other games
     if (freshData) import_bf_config(dir);
@@ -1621,6 +1686,9 @@ void fpv_sm64_init(void) {
         sTestWind = strstr(test, "wind") != NULL;
         sTestBowser = strstr(test, "bowser") != NULL;
         sTestZombie = strstr(test, "zombie") != NULL;
+        sTestReplay = strstr(test, "replay") != NULL;
+        sTestReplayAction = strstr(test, "replay=action") != NULL;
+        sTestGhost = strstr(test, "ghost") != NULL;
         if (sTestPilot) sTestCam = CAM_CHASE; // no lens pass or OSD
         if (sTestPilot && strstr(test, "pilot=")) sTestPilotYaw = atof(strstr(test, "pilot=") + 6) * (3.14159265f / 180.0f);
 #ifdef LIBFPV_KAMIKAZE
@@ -1690,7 +1758,9 @@ static void update_drone_object(void) {
     // geo_process_object consumes and clears throwMatrix every frame
     sDroneObj->header.gfx.throwMatrix = &sDroneMtx;
     vec3f_set(sDroneObj->header.gfx.scale, 0.1f, 0.1f, 0.1f);
-    s32 hidden = sCamMode == CAM_FPV && !sPilotView;
+    // on board: hidden in the FPV and action cameras, shown to a replay's free camera
+    s32 hidden = !sPilotView
+                 && (sCamMode == CAM_ACTION || (sCamMode == CAM_FPV && sFrame.camera_kind != FPV_CAMERA_FREE));
 #ifdef LIBFPV_KAMIKAZE
     hidden = hidden || sBoom != BOOM_NONE || (sFrame.flags & FPV_DRONE_DETONATED); // blown up
 #endif
@@ -1839,6 +1909,7 @@ static void deploy(struct MarioState *m) {
     sActive = TRUE;
     sCamMode = CAM_FPV;
     sPilotView = sPilotMoved = sPilotKeyHeld = FALSE;
+    fpv_record_set_level(fpv_world_level_name(gCurrLevelNum)); // the flights list names it
     sLevel = gCurrLevelNum;
     sArea = gCurrAreaIndex;
     sLastTick = now_ticks();
@@ -1846,8 +1917,29 @@ static void deploy(struct MarioState *m) {
     play_sound(SOUND_MENU_CLICK_FILE_SELECT, gDefaultSoundArgs);
 }
 
+static void remove_ghost(void) {
+    if (sGhostObj == NULL) return;
+    sGhostObj->header.gfx.throwMatrix = NULL;
+    sGhostObj->header.gfx.sharedChild = NULL;
+    obj_mark_for_deletion(sGhostObj);
+    sGhostObj = NULL;
+    sGhostBuilt = FALSE;
+}
+
+// the live world back from a replay's (the replay is over or the drone goes)
+static void replay_over(void) {
+    if (sWorldStatus >= 0) test_log("replay over: the live world back");
+    fpv_world_replay_end();
+    sWorldStatus = -1;
+    sReplay = FALSE;
+    sAfterReplay = TRUE;
+}
+
 static void recall(void) {
     if (!sActive) return;
+    // a replay ends with the drone: its world goes first, the objects are the live ones again
+    if (sReplay) fpv_replay_stop();
+    replay_over();
     release_keys();
     clear_solids();
     if (sDrone) fpv_drone_delete(sDrone);
@@ -1858,6 +1950,7 @@ static void recall(void) {
         obj_mark_for_deletion(sDroneObj);
     }
     sDroneObj = NULL;
+    remove_ghost();
     sActive = FALSE;
     sHaveFrame = FALSE;
     sAnchor = FALSE;
@@ -1910,13 +2003,24 @@ s32 fpv_sm64_camera_active(void) {
     return sActive && sHaveFrame && !sPilotView;
 }
 
-// the pilot's goggles are on screen: the FPV camera, or the static after the blast
+// the pilot's goggles are on screen: the FPV camera (a replay's too, as the DVR shows it), or
+// the static after the blast
 static s32 goggles_view(void) {
     if (!fpv_sm64_camera_active()) return FALSE;
 #ifdef LIBFPV_KAMIKAZE
     if (sBoom != BOOM_NONE) return sBoom == BOOM_SIGNAL_LOST;
 #endif
-    return sCamMode == CAM_FPV;
+    return sCamMode == CAM_FPV && sFrame.camera_kind == FPV_CAMERA_FPV;
+}
+
+// an action camera's clean picture is on screen: the action camera view, or a replay seen
+// through the action camera the player picked in F8 > Replay
+static s32 action_view(void) {
+    if (!fpv_sm64_camera_active()) return FALSE;
+#ifdef LIBFPV_KAMIKAZE
+    if (sBoom != BOOM_NONE) return FALSE;
+#endif
+    return sCamMode == CAM_ACTION || (sCamMode == CAM_FPV && sFrame.camera_kind == FPV_CAMERA_ACTION);
 }
 
 s32 fpv_sm64_osd_visible(void) {
@@ -1928,6 +2032,8 @@ s32 fpv_sm64_ui_hidden(void) {
     // a lost feed: only the static (libfpv blanks the OSD)
     if (goggles_view() && sBoom == BOOM_SIGNAL_LOST) return TRUE;
 #endif
+    // an action camera records the picture alone, with no game UI over it
+    if (action_view()) return TRUE;
     return fpv_sm64_osd_visible() && (sFrame.flags & FPV_DRONE_OSD_DISABLED);
 }
 
@@ -1984,6 +2090,86 @@ void fpv_sm64_filter_pad(OSContPad *pad) {
     pad->ext_stick_x = pad->ext_stick_y = 0;
 }
 
+// a hash of everything the replay must leave as it found it: every object, Mario and the HUD
+static u32 test_census(s32 *objects) {
+    u32 h = 2166136261u;
+    *objects = 0;
+    for (s32 i = 0; i < OBJECT_POOL_CAPACITY; i++) {
+        struct Object *o = &gObjectPool[i];
+        if (o->activeFlags == ACTIVE_FLAG_DEACTIVATED) continue;
+        (*objects)++;
+        const void *parts[] = { &o->activeFlags, &o->behavior, o->rawData.asU32, o->header.gfx.pos, o->header.gfx.angle,
+                                &o->header.gfx.unk38.animFrame, &o->header.gfx.sharedChild, &o->header.gfx.node.flags };
+        const size_t sizes[] = { sizeof(o->activeFlags), sizeof(o->behavior), sizeof(o->rawData.asU32), sizeof(Vec3f),
+                                 sizeof(Vec3s), sizeof(s16), sizeof(void *), sizeof(s16) };
+        for (int k = 0; k < 8; k++) {
+            const u8 *b = parts[k];
+            for (size_t j = 0; j < sizes[k]; j++) h = (h ^ b[j]) * 16777619u;
+        }
+    }
+    const u8 *b = (const u8 *) gMarioState->pos;
+    for (size_t j = 0; j < sizeof(Vec3f); j++) h = (h ^ b[j]) * 16777619u;
+    h = (h ^ gMarioState->action) * 16777619u;
+    h = (h ^ (u32) gHudDisplay.coins) * 16777619u;
+    h = (h ^ (u32) gMarioState->numCoins) * 16777619u;
+    return h;
+}
+
+static void test_replay_start(void) {
+    if (!sTestReplay || sTestDeploys != 1 || sTestTime < 9.5f || sTestReplayStep > 1) return;
+    if (sTestReplayAction && sTestReplayStep == 0) {
+        fpv_replay_options o;
+        fpv_replay_options_defaults(&o);
+        o.camera = FPV_CAMERA_ACTION;
+        fpv_replay_set_options(&o);
+    }
+    char *path = NULL;
+    fpv_result saved = fpv_record_save(&path);
+    fpv_result played = fpv_replay_play(path);
+    test_log("test replay: save %s (%s), play %s%s%s", fpv_result_string(saved), path ? path : "-",
+             fpv_result_string(played), played != FPV_OK ? ": " : "", played != FPV_OK ? fpv_last_error() : "");
+    if (path) fpv_free(path);
+    if (played == FPV_OK) {
+        sTestReplayStep = 2;
+    } else if (++sTestReplayTries > 30) {
+        sTestReplayStep = 3; // give up, the flight goes on
+    } else {
+        sTestReplayStep = 1;
+    }
+}
+
+// while the test's replay plays: the level drawn, slow motion between the second and third
+// screenshot's moments, stopped after the last
+static void test_replay_update(void) {
+    if (!sTestReplay || sTestReplayStep != 2) return;
+    static u32 frames;
+    frames++;
+    fpv_replay_state rs;
+    memset(&rs, 0, sizeof(rs));
+    rs.struct_size = sizeof(rs);
+    fpv_replay_get_state(&rs);
+    if (sTestShotSim[2] > 0.0 && sFrame.sim_time >= sTestShotSim[2] - 0.3 && sFrame.sim_time < sTestShotSim[2] && rs.speed > 0.5f) {
+        fpv_replay_set_speed(0.25f);
+        test_log("test replay: slow motion");
+    } else if (sFrame.sim_time >= sTestShotSim[2] && rs.speed < 0.5f) {
+        fpv_replay_set_speed(1.0f);
+    }
+    if (frames % 10 == 0) {
+        s32 ring = 0;
+        struct GraphNode *n = gObjParentGraphNode.children;
+        if (n) do { ring++; } while ((n = n->next) != gObjParentGraphNode.children && ring < 2000);
+        test_log("test replay: t %.2f sim %.3f speed %.2f flags 0x%x kind %u world %d, %d objects drawn, coins %d (hud %d), mario action 0x%x radio %d, drone %.0f %.0f %.0f",
+                 rs.time, sFrame.sim_time, rs.speed, sFrame.flags, sFrame.camera_kind, sWorldStatus, ring,
+                 gMarioState->numCoins, gHudDisplay.coins, gMarioState->action, fpv_sm64_radio_object() != NULL,
+                 sFrame.position[0], sFrame.position[1], sFrame.position[2]);
+    }
+    if ((sTestShotSim[3] > 0.0 && sFrame.sim_time >= sTestShotSim[3] + 0.3) || frames > 30 * 30) {
+        test_log("test replay: stopping at %.2f s", rs.time);
+        fpv_replay_stop();
+        sTestReplayStep = 3;
+    }
+}
+
 static void test_update(void) {
     if (!sTestLevel) return;
     if (sTestLevelFrames < 0) {
@@ -2021,6 +2207,24 @@ static void test_update(void) {
         float alt = sFrame.altitude < 0.0f ? target : sFrame.altitude;
         float thr = -0.45f + 0.006f * (target - alt) - 0.003f * sFrame.velocity[1];
         ch[2] = thr < -1.0f ? -1.0f : thr > 0.6f ? 0.6f : thr;
+    }
+    test_replay_start();
+    if (sTestGhost && sTestDeploys == 3) {
+        static s32 ghostAsked, ghostShot;
+        if (!ghostAsked && t > 0.3f) {
+            ghostAsked = TRUE;
+            fpv_result r = fpv_replay_ghost(NULL);
+            test_log("test ghost: %s%s%s", fpv_result_string(r), r != FPV_OK ? ": " : "", r != FPV_OK ? fpv_last_error() : "");
+        }
+        if (sTestLevelFrames % 15 == 0) {
+            test_log("test ghost: active %u t %.2f at %.0f %.0f %.0f, object %p flags 0x%x area %d/%d drawn %u, drone at %.0f %.0f %.0f, chase cam at %.0f %.0f %.0f",
+                     sFrame.ghost.active, sFrame.ghost.time, sFrame.ghost.position[0], sFrame.ghost.position[1],
+                     sFrame.ghost.position[2], (void *) sGhostObj, sGhostObj ? sGhostObj->header.gfx.node.flags : 0,
+                     sGhostObj ? sGhostObj->header.gfx.unk18 : -1, gCurrAreaIndex, sGhostDrawn, sFrame.position[0],
+                     sFrame.position[1], sFrame.position[2], sFrame.chase_camera.position[0],
+                     sFrame.chase_camera.position[1], sFrame.chase_camera.position[2]);
+        }
+        if (!ghostShot && t > 6.0f) ghostShot = 1;
     }
     if (sTestFar && sTestDeploys == 1 && t > 2.0f && t < 2.05f) {
         float far[3] = { sSpawnPos[0] + 3000.0f, sSpawnPos[1] + 300.0f, sSpawnPos[2] };
@@ -2117,7 +2321,7 @@ static u16 overlay_actions(void) {
                                               : sPilotView ? "Back to the drone" : "Recall the drone");
         fpv_overlay_set_action(ACTION_PILOT, sActive && !sPilotView ? "Back to Mario, the drone left flying" : NULL);
         fpv_overlay_set_action(ACTION_RESET, sActive ? "Repair and respawn the drone" : NULL);
-        fpv_overlay_set_action(ACTION_CAMERA, sActive && !sPilotView ? "Camera: FPV / chase / line of sight" : NULL);
+        fpv_overlay_set_action(ACTION_CAMERA, sActive && !sPilotView ? "Camera: FPV / chase / line of sight / action" : NULL);
         fpv_overlay_set_action(ACTION_HERE, sActive ? "Recall the drone and move Mario under it" : NULL);
     }
     u16 pressed = 0;
@@ -2162,6 +2366,7 @@ static fpv_view current_view(void) {
     if (sBoom == BOOM_SIGNAL_LOST) return FPV_VIEW_FPV;
     if (sBoom == BOOM_CUTSCENE) return FPV_VIEW_CHASE; // an outside camera on the blast
 #endif
+    // the action camera is heard on board, as the FPV one
     return sCamMode == CAM_CHASE ? FPV_VIEW_CHASE : sCamMode == CAM_LOS ? FPV_VIEW_LOS : FPV_VIEW_FPV;
 }
 
@@ -2392,19 +2597,154 @@ s32 fpv_sm64_anchored(void) {
     return sAnchored;
 }
 
+// --- replays --------------------------------------------------------------------------------
+
+// level_update, first thing in a game frame of PLAY_MODE_NORMAL: a replay plays (F8 > Replay,
+// not a ghost), and the game's logic holds still this frame. When one is over, the live world
+// is back before the logic runs.
+s32 fpv_sm64_replay_frozen(void) {
+    s32 playing = FALSE;
+    if (sInited && sActive && sDrone != NULL) {
+        fpv_replay_state rs;
+        memset(&rs, 0, sizeof(rs));
+        rs.struct_size = sizeof(rs);
+        playing = fpv_replay_get_state(&rs) == FPV_OK && rs.playing && !rs.ghost;
+    }
+    if (!playing && sReplay) {
+        replay_over();
+        if (sTestReplay) {
+            s32 objects;
+            u32 census = test_census(&objects);
+            test_log("test replay: live world after: %d objects, census %08x (%s), coins %d, mario at %.0f %.0f %.0f action 0x%x",
+                     objects, census, census == sTestCensus ? "as it was" : "CHANGED", gMarioState->numCoins,
+                     gMarioState->pos[0], gMarioState->pos[1], gMarioState->pos[2], gMarioState->action);
+        }
+    }
+    if (playing && !sReplay) {
+        test_log("replay: the game held, the level as recorded");
+        if (sTestReplay) {
+            // at a game frame's start, as the census after it is taken
+            s32 objects;
+            sTestCensus = test_census(&objects);
+            test_log("test replay: live world before: %d objects, census %08x, coins %d, mario at %.0f %.0f %.0f action 0x%x",
+                     objects, sTestCensus, gMarioState->numCoins, gMarioState->pos[0], gMarioState->pos[1],
+                     gMarioState->pos[2], gMarioState->action);
+        }
+    }
+    sReplay = playing;
+    return playing;
+}
+
+// A game frame while a replay plays: no game logic and nothing done to the world, which is
+// drawn as it was recorded. The views work as live; R and Y have nothing to act on (the drone
+// is a recording) and F7 puts the drone away, ending the replay.
+static void replay_update(struct MarioState *m, u16 pressed, s32 radioPilot) {
+    if (sPilotView && ((pressed & (FPV_BTN_TOGGLE >> FPV_BTN_SHIFT)) || radioPilot)) {
+        back_to_drone();
+    } else if (pressed & (FPV_BTN_TOGGLE >> FPV_BTN_SHIFT)) {
+        recall();
+        return;
+    } else if (pressed & (FPV_BTN_PILOT >> FPV_BTN_SHIFT)) {
+        to_pilot();
+    }
+    if (pressed & ((FPV_BTN_RESET | FPV_BTN_HERE) >> FPV_BTN_SHIFT)) {
+        play_sound(SOUND_MENU_CAMERA_BUZZ, gDefaultSoundArgs);
+    }
+    if ((pressed & (FPV_BTN_CAMERA >> FPV_BTN_SHIFT)) && !sPilotView) {
+        sCamMode = (sCamMode + 1) % CAM_COUNT;
+        play_sound(SOUND_MENU_CHANGE_SELECT, gDefaultSoundArgs);
+    }
+    update_view_and_pilot(m);
+    sAnchor = FALSE;
+    // the flight goes on through fpv_drone_tick (fpv_sm64_frame_tick), from the recording
+    sUpdateTimer = gGlobalTimer;
+
+    fpv_replay_state rs;
+    memset(&rs, 0, sizeof(rs));
+    rs.struct_size = sizeof(rs);
+    fpv_replay_get_state(&rs);
+    struct Object *keep[2] = { sDroneObj, NULL };
+    s32 status = fpv_world_replay(sFrame.sim_time, rs.paused ? 0.0f : rs.speed, keep);
+    if (status != sWorldStatus) {
+        test_log("replay: %s", status == FPV_WORLD_SHOWN ? "the recorded level"
+                                : status == FPV_WORLD_ELSEWHERE ? "flown in another level or area, the live one held"
+                                                                : "no level in the recording, the live one held");
+    }
+    sWorldStatus = status;
+    if (status == FPV_WORLD_ELSEWHERE && !fpv_sm64_ui_hidden()) {
+        print_text_centered(SCREEN_WIDTH / 2, 30, "FLOWN IN ANOTHER COURSE");
+    }
+    update_drone_object();
+    if (sImpactSpeed > BONK_MIN_SPEED && sDroneObj) {
+        play_sound(SOUND_ACTION_BONK, sDroneObj->header.gfx.cameraToObject); // the recorded impacts
+    }
+    sImpactSpeed = 0.0f;
+    vec3f_set(sPrevPos, sFrame.position[0], sFrame.position[1], sFrame.position[2]);
+    test_replay_update();
+}
+
+// A recorded flight flying with the live one (F8 > Replay > "Fly with it"): a second drone,
+// tinted and see-through, with no collision and no effect on anything
+static void update_ghost(void) {
+    const fpv_ghost *gh = &sFrame.ghost;
+    s32 want = gh->active && !(sFrame.flags & FPV_DRONE_REPLAY) && gMarioObject != NULL;
+    if (!want) {
+        remove_ghost();
+        return;
+    }
+    if (sGhostObj == NULL) {
+        sGhostObj = spawn_object(gMarioObject, MODEL_NONE, bhvStaticObject);
+        if (sGhostObj == NULL) return;
+        sGhostObj->header.gfx.sharedChild = &sGhostBodyNode.fnNode.node;
+        sGhostObj->oFlags &= ~OBJ_FLAG_UPDATE_GFX_POS_AND_ANGLE;
+        float motors[4][3];
+        s32 layout = FALSE;
+        for (int i = 0; i < 4; i++) {
+            memcpy(motors[i], gh->motor_position[i], sizeof(motors[i]));
+            layout |= motors[i][0] != 0.0f || motors[i][2] != 0.0f;
+        }
+        if (!layout) { // the live quad's, if the recording has none
+            for (int i = 0; i < 4; i++) memcpy(motors[i], sFrame.motors[i].position, sizeof(motors[i]));
+        }
+        build_drone_model(&sGhostModel, (const float(*)[3]) motors, TRUE);
+        sGhostBuilt = TRUE;
+        test_log("ghost: flying with a recorded flight");
+    }
+    static const float ax[3][3] = { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } };
+    for (int j = 0; j < 3; j++) {
+        float out[3];
+        quat_rotate(gh->rotation, ax[j], out);
+        for (int k = 0; k < 3; k++) sGhostMtx[j][k] = out[k];
+        sGhostMtx[j][3] = 0.0f;
+    }
+    for (int k = 0; k < 3; k++) sGhostMtx[3][k] = gh->position[k];
+    sGhostMtx[3][3] = 1.0f;
+    sGhostObj->oPosX = gh->position[0];
+    sGhostObj->oPosY = gh->position[1];
+    sGhostObj->oPosZ = gh->position[2];
+    sGhostObj->header.gfx.throwMatrix = &sGhostMtx;
+    vec3f_set(sGhostObj->header.gfx.scale, 0.1f, 0.1f, 0.1f);
+    sGhostObj->header.gfx.node.flags |= GRAPH_RENDER_ACTIVE;
+    sGhostObj->header.gfx.node.flags &= ~GRAPH_RENDER_INVISIBLE;
+}
+
 void fpv_sm64_update(void) {
     if (!sInited) return;
-#ifdef LIBFPV_KAMIKAZE
-    finish_victims();
-    blast_effects();
-#endif
-    test_update();
     struct MarioState *m = gMarioState;
     sPilotCfg.struct_size = sizeof(sPilotCfg);
     if (fpv_pilot_get_config(&sPilotCfg) != FPV_OK) sPilotCfg.features = FPV_PILOT_STAND_IN | FPV_PILOT_POSE;
     s32 radioPilot;
     u16 pressed = sPadPressed | overlay_actions() | control_presses(&radioPilot);
     sPadPressed = 0;
+    if (sActive && sReplay) {
+        replay_update(m, pressed, radioPilot);
+        return;
+    }
+#ifdef LIBFPV_KAMIKAZE
+    finish_victims();
+    blast_effects();
+#endif
+    test_update();
 
     if (sActive) {
         s32 lost = gCurrLevelNum != sLevel || gCurrAreaIndex != sArea || gMarioObject == NULL
@@ -2473,15 +2813,24 @@ void fpv_sm64_update(void) {
 #ifdef LIBFPV_KAMIKAZE
     wrecked = sBoom != BOOM_NONE || (sFrame.flags & FPV_DRONE_DETONATED);
 #endif
-    if (dx * dx + dy * dy + dz * dz < 1000.0f * 1000.0f && !wrecked) { // skip respawn teleports
+    // a replay's frames are pictures, and the first live one after it is back where the flight
+    // was: nothing is swept between them
+    s32 replayFrame = (sFrame.flags & FPV_DRONE_REPLAY) != 0;
+    s32 sweep = !replayFrame && !sAfterReplay;
+    if (replayFrame) sAfterReplay = TRUE;
+    else sAfterReplay = FALSE;
+    if (sweep && dx * dx + dy * dy + dz * dz < 1000.0f * 1000.0f && !wrecked) { // skip respawn teleports
         drone_interactions(sPrevPos, cur, speed);
     }
     vec3f_copy(sPrevPos, cur);
+    update_ghost();
 
     if (sImpactSpeed > BONK_MIN_SPEED && sDroneObj) {
         play_sound(SOUND_ACTION_BONK, sDroneObj->header.gfx.cameraToObject);
     }
     sImpactSpeed = 0.0f;
+    // what the level looks like now, for this flight's recording (stamped by the next tick)
+    fpv_world_record(sFrame.sim_time, fpv_sm64_radio_object() != NULL);
 }
 
 void fpv_sm64_frame_tick(void) {
@@ -2507,14 +2856,17 @@ void fpv_sm64_frame_tick(void) {
     }
     sHaveFrame = TRUE;
     if (!sModelBuilt && (sFrame.motors[0].position[0] != 0.0f || sFrame.motors[0].position[2] != 0.0f)) {
-        build_drone_model(&sFrame);
-        build_motor_model();
+        float motors[4][3];
+        for (int i = 0; i < 4; i++) memcpy(motors[i], sFrame.motors[i].position, sizeof(motors[i]));
+        build_drone_model(&sModel, (const float(*)[3]) motors, FALSE);
         sModelBuilt = TRUE;
     }
 
     for (int i = 0; i < 4; i++) {
         sPropAngle[i] += sFrame.motors[i].rpm / 60.0f * 6.2831853f * dt * sFrame.motors[i].spin_direction;
         sPropAngle[i] = fmodf(sPropAngle[i], 6.2831853f);
+        sGhostPropAngle[i] += sFrame.ghost.motor_rpm[i] / 60.0f * 6.2831853f * dt * sFrame.motors[i].spin_direction;
+        sGhostPropAngle[i] = fmodf(sGhostPropAngle[i], 6.2831853f);
     }
     for (u32 i = 0; i < sFrame.impact_count; i++) {
         if (sFrame.impacts[i].speed > sImpactSpeed) sImpactSpeed = sFrame.impacts[i].speed;
@@ -2642,6 +2994,7 @@ static const fpv_camera *active_camera(void) {
     switch (sCamMode) {
         case CAM_CHASE: return &sFrame.chase_camera;
         case CAM_LOS: return &sFrame.los_camera;
+        case CAM_ACTION: return &sFrame.action_camera;
         default: return &sFrame.camera;
     }
 }
@@ -2715,6 +3068,8 @@ static s32 video_feed_view(void) {
 // edges show the FOV the player chose (docs/INTEGRATION.md in libfpv)
 static f32 camera_fov(const fpv_camera *c) {
     f32 fov = c->fov_y_degrees;
+    // an action camera's lens (fpv_action_gl2.h) takes the scene at its FOV and the window's aspect
+    if (action_view()) return fov;
     // the camera's own aspect, with bars: libfpv's widening is exact
     if (c == &sFrame.camera && video_feed_view() && (sFrame.video_feed.flags & FPV_VIDEO_FEED_RESOLUTION)) return fov;
     float aspect = gfx_current_dimensions.height ? (float) gfx_current_dimensions.width / (float) gfx_current_dimensions.height : 0.0f;
@@ -2758,6 +3113,18 @@ void fpv_sm64_gfx_scene_done(int width, int height) {
 #ifndef RAPI_GL
     return;
 #endif
+    if (action_view()) {
+        // clean and stabilized: the action camera's lens and motion blur (libfpv's
+        // fpv_action_gl2.h), or the lens alone where that can't run
+        const fpv_camera *c = active_camera();
+        const float *blur = sFrame.action_blur;
+        if (blur[0] == 0.0f && blur[1] == 0.0f && blur[2] == 0.0f && blur[3] == 0.0f) blur = NULL; // an older libfpv
+        if (!gfx_fpv_gl_action(c, blur, width, height)) {
+            gfx_fpv_gl_postprocess(width, height, c->distortion_k1, c->distortion_k2, c->distortion_zoom, 0.0f, 0.0f,
+                                   0.0f, 0.0f, sTime);
+        }
+        return;
+    }
     if (!goggles_view()) return;
     // the goggles as libfpv's video feed draws them, the OSD included (an analog OSD goes into
     // the signal and gets its noise); the game's HUD still comes on top
@@ -2806,7 +3173,7 @@ static void vita_text_input(void) {
 
 #ifdef TARGET_VITA
 void fpv_sm64_gfx_frame_begin(int width, int height) {
-    if (sInited && goggles_view()) gfx_fpv_gl_scene_begin(width, height);
+    if (sInited && (goggles_view() || action_view())) gfx_fpv_gl_scene_begin(width, height);
 }
 #endif
 
@@ -2828,9 +3195,20 @@ void fpv_sm64_gfx_frame_done(int width, int height) {
                         height);
     }
     sOsdDrawn = FALSE;
+#ifndef TARGET_VITA
+    // a replay's free camera ("noclip") takes the mouse while it is on screen and the overlay is
+    // closed: hidden and relative, its motion turns the camera (fpv_sm64_mouse_move)
+    s32 look = fpv_sm64_camera_active() && sCamMode == CAM_FPV && sFrame.camera_kind == FPV_CAMERA_FREE
+               && !fpv_overlay_wants_input();
+    if (look != sMouseLook) {
+        sMouseLook = look;
+        SDL_SetRelativeMouseMode(look ? SDL_TRUE : SDL_FALSE);
+    }
+#endif
     // the game hides the cursor in fullscreen; the overlay needs it. Either way it hides after 3 s still
     s32 cursor = (fpv_overlay_is_open() || !configWindow.fullscreen) && sMouseTick &&
                  now - sMouseTick < 3 * SDL_GetPerformanceFrequency();
+    if (sMouseLook) cursor = FALSE;
     if (cursor != (SDL_ShowCursor(SDL_QUERY) == SDL_ENABLE)) SDL_ShowCursor(cursor ? SDL_ENABLE : SDL_DISABLE);
     fpv_overlay_set_display((float) width, (float) height, height > 900 ? (float) height / 900.0f : 1.0f);
     gfx_fpv_gl_draw(fpv_overlay_render(dt), width, height);
@@ -2867,12 +3245,32 @@ void fpv_sm64_gfx_frame_done(int width, int height) {
         afterFrames = -1;
     }
 #endif
-    if (sTestLevel && sActive && shotIdx < 4 && sTestTime >= shots[shotIdx]) {
+    if (sTestLevel && sActive && !sReplay && shotIdx < 4 && sTestTime >= shots[shotIdx]) {
         char path[SYS_MAX_PATH];
         snprintf(path, sizeof(path), "%s/fpv_shot%d.bmp", sys_user_path(), shotIdx);
         gfx_fpv_gl_save_bmp(path, width, height);
-        test_log("screenshot %s", path);
+        sTestShotSim[shotIdx] = sFrame.sim_time;
+        test_log("screenshot %s at sim %.3f", path, sFrame.sim_time);
         shotIdx++;
+    }
+    static int ghostShot;
+    if (sTestGhost && sGhostObj != NULL && sTestDeploys == 3 && sTestTime >= 5.5f && !ghostShot) {
+        char path[SYS_MAX_PATH];
+        snprintf(path, sizeof(path), "%s/fpv_shot_ghost.bmp", sys_user_path());
+        gfx_fpv_gl_save_bmp(path, width, height);
+        test_log("screenshot %s, ghost at %.0f %.0f %.0f", path, sFrame.ghost.position[0], sFrame.ghost.position[1],
+                 sFrame.ghost.position[2]);
+        ghostShot = 1;
+    }
+    // the replay's, at the moments of the live ones
+    static int replayShot = 1;
+    if (sTestReplay && sReplay && replayShot < 4 && sTestShotSim[replayShot] > 0.0
+        && sFrame.sim_time >= sTestShotSim[replayShot]) {
+        char path[SYS_MAX_PATH];
+        snprintf(path, sizeof(path), "%s/fpv_shot_replay%d.bmp", sys_user_path(), replayShot);
+        gfx_fpv_gl_save_bmp(path, width, height);
+        test_log("screenshot %s at sim %.3f (world %d)", path, sFrame.sim_time, sWorldStatus);
+        replayShot++;
     }
 #endif
 }
@@ -2909,9 +3307,14 @@ void fpv_sm64_key(int fpvKey, int down) {
     fpv_input_key(fpvKey, down);
 }
 
-void fpv_sm64_mouse_move(float x, float y) {
+void fpv_sm64_mouse_move(float x, float y, float dx, float dy) {
     sMouseTick = now_ticks();
-    if (sInited) fpv_overlay_mouse_move(x, y);
+    if (!sInited) return;
+    if (sMouseLook) {
+        fpv_input_mouse_look(dx, dy); // the replay's free camera looks around
+    } else {
+        fpv_overlay_mouse_move(x, y);
+    }
 }
 void fpv_sm64_mouse_button(int button, int down) {
     sMouseTick = now_ticks();
