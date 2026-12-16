@@ -84,7 +84,7 @@ The result is `build/us_pc/sm64.us.f3dex2e.exe` with `libfpv.dll` next to it. SD
 
 `make FPV_DRONE=1 app` wraps the build in a double-clickable `build/us_pc/SM64EX FPV.app`. It bundles libfpv and the Homebrew SDL2 under `Contents/Frameworks`, so neither has to be installed to run it. For an icon, put any image `sips` can read (`.ico`, `.png`...) at `mac/AppIcon.<ext>` (git ignores it) or pass `APP_ICON=<path>`. The app name and version can be changed with `APP_NAME` and `APP_VERSION`. The bundle is ad-hoc signed and not notarised. It is built for the host architecture and the macOS version of the build machine. On another Mac, Gatekeeper blocks it until you right-click > Open it (or run `xattr -dr com.apple.quarantine` on it). It contains the game's assets, so don't share it.
 
-`libfpv.dll` (or `libfpv.so.0`, or `libfpv.0.dylib` on macOS) is copied next to the executable and must ship with it. Only the OpenGL renderer draws the lens effect, the OSD and the overlay.
+`libfpv.dll` (or `libfpv.so.0`, or `libfpv.0.dylib` on macOS) is copied next to the executable and must ship with it. Only the OpenGL and Direct3D 11 (`RENDER_API=D3D11`, Windows) renderers draw the lens effect, the video feed, the OSD and the overlay. The Direct3D 11 build is the one NVIDIA ShadowPlay / Instant Replay records as a game; it needs `d3dcompiler_47.dll`, which Windows 10 and later have.
 
 For everything else about building (dependencies, ROM placement, other platforms), the [sm64ex wiki](https://github.com/sm64pc/sm64ex/wiki) applies. Without `FPV_DRONE=1` the build is plain sm64ex.
 

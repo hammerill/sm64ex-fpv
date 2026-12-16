@@ -10,6 +10,7 @@
 #include <windows.h>
 #include <wrl/client.h>
 #include <dxgi1_3.h>
+#include <dxgi1_6.h>
 #include <versionhelpers.h>
 
 #include <shellscalingapi.h>
@@ -30,6 +31,99 @@
 #include "gfx_pc.h"
 
 #define WINCLASS_NAME L"N64GAME"
+
+#ifdef FPV_DRONE
+#include <windowsx.h>
+#include <libfpv.h>
+extern "C" {
+#include "../fpv/fpv_sm64.h"
+}
+#include "gfx_dxgi_fpv.h"
+
+// The drone's keyboard, text and mouse, as gfx_sdl2.c gives them to libfpv. Keys by their
+// scan codes (bit 8: extended), not virtual keys: libfpv's letter keys are physical
+// positions (W/A/S/D sit under the left hand on AZERTY too).
+static int fpv_key_from_scancode(int sc) {
+    static const char letters[3][11] = { "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM" };
+    static const int rowStart[3] = { 0x10, 0x1E, 0x2C };
+    if (sc < 0x100) {
+        for (int r = 0; r < 3; r++) {
+            int n = (int) strlen(letters[r]);
+            if (sc >= rowStart[r] && sc < rowStart[r] + n) return letters[r][sc - rowStart[r]];
+        }
+        if (sc >= 0x02 && sc <= 0x0A) return '1' + (sc - 0x02);
+        if (sc >= 0x3B && sc <= 0x44) return FPV_KEY_F1 + (sc - 0x3B);
+    }
+    switch (sc) {
+        case 0x0B: return '0';
+        case 0x57: return FPV_KEY_F11;
+        case 0x58: return FPV_KEY_F12;
+        case 0x0F: return FPV_KEY_TAB;
+        case 0x1C: case 0x11C: return FPV_KEY_ENTER;
+        case 0x01: return FPV_KEY_ESCAPE;
+        case 0x39: return FPV_KEY_SPACE;
+        case 0x14B: return FPV_KEY_LEFT;
+        case 0x14D: return FPV_KEY_RIGHT;
+        case 0x148: return FPV_KEY_UP;
+        case 0x150: return FPV_KEY_DOWN;
+        case 0x149: return FPV_KEY_PAGE_UP;
+        case 0x151: return FPV_KEY_PAGE_DOWN;
+        case 0x147: return FPV_KEY_HOME;
+        case 0x14F: return FPV_KEY_END;
+        case 0x152: return FPV_KEY_INSERT;
+        case 0x153: return FPV_KEY_DELETE;
+        case 0x0E: return FPV_KEY_BACKSPACE;
+        case 0x2A: return FPV_KEY_LSHIFT;
+        case 0x36: case 0x136: return FPV_KEY_RSHIFT;
+        case 0x1D: return FPV_KEY_LCTRL;
+        case 0x11D: return FPV_KEY_RCTRL;
+        case 0x38: return FPV_KEY_LALT;
+        case 0x138: return FPV_KEY_RALT;
+        default: return FPV_KEY_NONE;
+    }
+}
+
+static struct {
+    bool cursor_shown = true;
+    bool relative;
+    bool have_last;
+    int last_x, last_y;
+    WCHAR high_surrogate;
+} fpv_mouse;
+
+static void fpv_key_message(UINT message, WPARAM w_param, LPARAM l_param) {
+    bool down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
+    if (down && (l_param & (1 << 30))) return; // auto-repeat
+    // Alt+Enter toggles fullscreen and must not reach the drone (Enter arms)
+    if (down && w_param == VK_RETURN && (GetKeyState(VK_MENU) & 0x8000)) return;
+    fpv_sm64_key(fpv_key_from_scancode((int) ((l_param >> 16) & 0x1ff)), down);
+}
+
+// UTF-16 from WM_CHAR to UTF-8; control characters are keys, not text
+static void fpv_char_message(WPARAM w_param) {
+    WCHAR c = (WCHAR) w_param;
+    if (c >= 0xD800 && c <= 0xDBFF) {
+        fpv_mouse.high_surrogate = c;
+        return;
+    }
+    unsigned int cp = c;
+    if (c >= 0xDC00 && c <= 0xDFFF) {
+        if (!fpv_mouse.high_surrogate) return;
+        cp = 0x10000 + (((unsigned int) fpv_mouse.high_surrogate - 0xD800) << 10) + (c - 0xDC00);
+    }
+    fpv_mouse.high_surrogate = 0;
+    if (cp < 32 || cp == 127) return;
+    char u[5] = { 0 };
+    if (cp < 0x80) u[0] = (char) cp;
+    else if (cp < 0x800) u[0] = (char) (0xC0 | (cp >> 6)), u[1] = (char) (0x80 | (cp & 0x3F));
+    else if (cp < 0x10000)
+        u[0] = (char) (0xE0 | (cp >> 12)), u[1] = (char) (0x80 | ((cp >> 6) & 0x3F)), u[2] = (char) (0x80 | (cp & 0x3F));
+    else
+        u[0] = (char) (0xF0 | (cp >> 18)), u[1] = (char) (0x80 | ((cp >> 12) & 0x3F)),
+        u[2] = (char) (0x80 | ((cp >> 6) & 0x3F)), u[3] = (char) (0x80 | (cp & 0x3F));
+    fpv_sm64_text(u);
+}
+#endif
 
 #define DECLARE_GFX_DXGI_FUNCTIONS
 #include "gfx_dxgi.h"
@@ -158,7 +252,9 @@ static void toggle_borderless_window_full_screen(bool enable) {
             ShowWindow(dxgi.h_wnd, SW_RESTORE);
         }
 
+#ifndef FPV_DRONE // the drone's code shows and hides the cursor (gfx_dxgi_fpv_show_cursor)
         ShowCursor(TRUE);
+#endif
 
         dxgi.is_full_screen = false;
     } else {
@@ -188,7 +284,9 @@ static void toggle_borderless_window_full_screen(bool enable) {
         SetWindowLongPtr(dxgi.h_wnd, GWL_STYLE, WS_VISIBLE | WS_POPUP);
         SetWindowPos(dxgi.h_wnd, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED);
 
+#ifndef FPV_DRONE
         ShowCursor(FALSE);
+#endif
 
         dxgi.is_full_screen = true;
     }
@@ -257,14 +355,86 @@ static LRESULT CALLBACK gfx_dxgi_wnd_proc(HWND h_wnd, UINT message, WPARAM w_par
             if (dxgi.on_all_keys_up != nullptr) {
                 dxgi.on_all_keys_up();
             }
+#ifdef FPV_DRONE
+            // the relative mouse lets the cursor go while another window has the focus
+            if (fpv_mouse.relative) gfx_dxgi_fpv_relative_mouse(2 | (w_param ? 1 : 0));
+#endif
             break;
         case WM_KEYDOWN:
+#ifdef FPV_DRONE
+            fpv_key_message(message, w_param, l_param);
+#endif
             onkeydown(w_param, l_param);
             break;
         case WM_KEYUP:
+#ifdef FPV_DRONE
+            fpv_key_message(message, w_param, l_param);
+#endif
             onkeyup(w_param, l_param);
             break;
+#ifdef FPV_DRONE
+        case WM_SYSKEYUP:
+            fpv_key_message(message, w_param, l_param);
+            // Alt and F10 alone would open the window menu and stall the game
+            if (w_param == VK_MENU || w_param == VK_F10) break;
+            return DefWindowProcW(h_wnd, message, w_param, l_param);
+        case WM_CHAR:
+            fpv_char_message(w_param);
+            break;
+        case WM_MOUSEMOVE: {
+            int x = GET_X_LPARAM(l_param), y = GET_Y_LPARAM(l_param);
+            if (!fpv_mouse.relative) {
+                int dx = fpv_mouse.have_last ? x - fpv_mouse.last_x : 0, dy = fpv_mouse.have_last ? y - fpv_mouse.last_y : 0;
+                fpv_sm64_mouse_move((float) x, (float) y, (float) dx, (float) dy);
+            }
+            fpv_mouse.last_x = x, fpv_mouse.last_y = y, fpv_mouse.have_last = true;
+            break;
+        }
+        case WM_INPUT: {
+            // the relative mouse's motion, unaccelerated (as SDL's relative mode)
+            RAWINPUT ri;
+            UINT size = sizeof ri;
+            if (fpv_mouse.relative &&
+                GetRawInputData((HRAWINPUT) l_param, RID_INPUT, &ri, &size, sizeof(RAWINPUTHEADER)) != (UINT) -1 &&
+                ri.header.dwType == RIM_TYPEMOUSE && !(ri.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) &&
+                (ri.data.mouse.lLastX || ri.data.mouse.lLastY)) {
+                fpv_sm64_mouse_move((float) fpv_mouse.last_x, (float) fpv_mouse.last_y, (float) ri.data.mouse.lLastX,
+                                    (float) ri.data.mouse.lLastY);
+            }
+            return DefWindowProcW(h_wnd, message, w_param, l_param);
+        }
+        case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN:
+        case WM_LBUTTONUP: case WM_RBUTTONUP: case WM_MBUTTONUP: {
+            bool down = message == WM_LBUTTONDOWN || message == WM_RBUTTONDOWN || message == WM_MBUTTONDOWN;
+            int button = message == WM_LBUTTONDOWN || message == WM_LBUTTONUP ? 0
+                         : message == WM_RBUTTONDOWN || message == WM_RBUTTONUP ? 1 : 2;
+            // a drag (a slider in the overlay) keeps the mouse outside the window
+            if (down) SetCapture(h_wnd);
+            else if (!(w_param & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON))) ReleaseCapture();
+            fpv_sm64_mouse_button(button, down);
+            break;
+        }
+        case WM_MOUSEWHEEL:
+            fpv_sm64_mouse_wheel(0.0f, (float) GET_WHEEL_DELTA_WPARAM(w_param) / WHEEL_DELTA);
+            break;
+        case WM_MOUSEHWHEEL:
+            fpv_sm64_mouse_wheel((float) GET_WHEEL_DELTA_WPARAM(w_param) / WHEEL_DELTA, 0.0f);
+            break;
+        case WM_SETCURSOR:
+            if (LOWORD(l_param) == HTCLIENT) {
+                SetCursor(fpv_mouse.cursor_shown && !fpv_mouse.relative ? LoadCursor(nullptr, IDC_ARROW) : nullptr);
+                return TRUE;
+            }
+            return DefWindowProcW(h_wnd, message, w_param, l_param);
+        case WM_SYSCOMMAND:
+            if ((w_param & 0xFFF0) == SC_KEYMENU) break; // Alt / F10: no window menu
+            return DefWindowProcW(h_wnd, message, w_param, l_param);
+#endif
         case WM_SYSKEYDOWN:
+#ifdef FPV_DRONE
+            fpv_key_message(message, w_param, l_param);
+            if (w_param == VK_F10 || (w_param == VK_MENU)) break;
+#endif
             if ((w_param == VK_RETURN) && ((l_param & 1 << 30) == 0)) {
                 toggle_borderless_window_full_screen(!dxgi.is_full_screen);
                 break;
@@ -344,6 +514,49 @@ static void gfx_dxgi_init(const char *window_title) {
 
     update_screen_settings();
 }
+
+#ifdef FPV_DRONE
+extern "C" void gfx_dxgi_fpv_show_cursor(int show) {
+    if (fpv_mouse.cursor_shown == (show != 0)) return;
+    fpv_mouse.cursor_shown = show != 0;
+    // the cursor changes now if it is over the window, not at its next motion
+    POINT p;
+    if (dxgi.h_wnd && GetCursorPos(&p) && WindowFromPoint(p) == dxgi.h_wnd) {
+        ScreenToClient(dxgi.h_wnd, &p);
+        RECT r;
+        GetClientRect(dxgi.h_wnd, &r);
+        if (PtInRect(&r, p)) SetCursor(fpv_mouse.cursor_shown && !fpv_mouse.relative ? LoadCursor(nullptr, IDC_ARROW) : nullptr);
+    }
+}
+
+// on: 0 off, 1 on; 2 | active from WM_ACTIVATEAPP: the focus came back (1) or went (0)
+extern "C" void gfx_dxgi_fpv_relative_mouse(int on) {
+    static bool registered;
+    bool focus = !(on & 2) || (on & 1);
+    if (!(on & 2)) {
+        if (fpv_mouse.relative == (on != 0)) return;
+        fpv_mouse.relative = on != 0;
+    }
+    if (fpv_mouse.relative && !registered) {
+        RAWINPUTDEVICE rid = { 0x01, 0x02, 0, dxgi.h_wnd }; // the generic desktop's mouse
+        registered = RegisterRawInputDevices(&rid, 1, sizeof rid) != FALSE;
+    }
+    if (fpv_mouse.relative && focus && dxgi.h_wnd) {
+        // the cursor held in the middle of the window, hidden
+        RECT r;
+        GetClientRect(dxgi.h_wnd, &r);
+        POINT c = { (r.left + r.right) / 2, (r.top + r.bottom) / 2 };
+        ClientToScreen(dxgi.h_wnd, &c);
+        RECT clip = { c.x, c.y, c.x + 1, c.y + 1 };
+        SetCursorPos(c.x, c.y);
+        ClipCursor(&clip);
+        SetCursor(nullptr);
+    } else {
+        ClipCursor(nullptr);
+        if (!fpv_mouse.relative && fpv_mouse.cursor_shown) SetCursor(LoadCursor(nullptr, IDC_ARROW));
+    }
+}
+#endif
 
 static void gfx_dxgi_set_keyboard_callbacks(bool (*on_key_down)(int scancode), bool (*on_key_up)(int scancode), void (*on_all_keys_up)(void)) {
     dxgi.on_key_down = on_key_down;
@@ -541,8 +754,20 @@ void gfx_dxgi_create_factory_and_device(bool debug, int d3d_version, bool (*crea
         ThrowIfFailed(dxgi.CreateDXGIFactory1(__uuidof(IDXGIFactory2), &dxgi.factory));
     }
 
+    // the high-performance GPU first (Windows 10 1803+): on a laptop with two, the dedicated one,
+    // not the integrated one that comes first in EnumAdapters1's order
+    ComPtr<IDXGIFactory6> factory6;
+    dxgi.factory.As(&factory6);
+    auto enum_adapter = [&](UINT i, ComPtr<IDXGIAdapter1> &out) -> HRESULT {
+        out.Reset();
+        if (factory6) {
+            return factory6->EnumAdapterByGpuPreference(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, __uuidof(IDXGIAdapter1),
+                                                       (void **) out.ReleaseAndGetAddressOf());
+        }
+        return dxgi.factory->EnumAdapters1(i, out.ReleaseAndGetAddressOf());
+    };
     ComPtr<IDXGIAdapter1> adapter;
-    for (UINT i = 0; dxgi.factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; i++) {
+    for (UINT i = 0; enum_adapter(i, adapter) != DXGI_ERROR_NOT_FOUND; i++) {
         DXGI_ADAPTER_DESC1 desc;
         adapter->GetDesc1(&desc);
         if (desc.Flags & 2/*DXGI_ADAPTER_FLAG_SOFTWARE*/) { // declaration missing in mingw headers

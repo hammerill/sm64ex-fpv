@@ -703,6 +703,20 @@ static void gfx_d3d11_finish_render(void) {
 
 } // namespace
 
+#ifdef FPV_DRONE
+#include "gfx_fpv_d3d11.h"
+
+// for gfx_fpv_d3d11.cpp: the FPV drone's lens, video feed, OSD and overlay draw over the
+// back buffer between the game's draws
+void gfx_d3d11_fpv_targets(ID3D11Device **device, ID3D11DeviceContext **context, ID3D11RenderTargetView **backbuffer,
+                           ID3D11DepthStencilView **depth) {
+    *device = d3d.device.Get();
+    *context = d3d.context.Get();
+    *backbuffer = d3d.backbuffer_view.Get();
+    *depth = d3d.depth_stencil_view.Get();
+}
+#endif
+
 struct GfxRenderingAPI gfx_direct3d11_api = {
     gfx_d3d11_z_is_from_0_to_1,
     gfx_d3d11_unload_shader,

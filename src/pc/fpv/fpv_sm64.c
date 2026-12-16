@@ -68,12 +68,29 @@
 #include "pc/gfx/gfx_pc.h"
 #include "game/print.h"
 #include "fpv_world.h"
-#ifdef RAPI_GL
+// the renderer's FPV layers: the lens, the video feed, the OSD and the overlay
+#if defined(RAPI_GL)
 #include "pc/gfx/gfx_fpv_gl.h"
+#define FPV_GFX 1
+#define fpv_gfx_postprocess gfx_fpv_gl_postprocess
+#define fpv_gfx_draw gfx_fpv_gl_draw
+#define fpv_gfx_video gfx_fpv_gl_video
+#define fpv_gfx_save_bmp gfx_fpv_gl_save_bmp
+void gfx_fpv_gl_save_bmp(const char *path, int width, int height);
+#elif defined(RAPI_D3D11)
+#include "pc/gfx/gfx_fpv_d3d11.h"
+#define FPV_GFX 1
+#define fpv_gfx_postprocess gfx_fpv_d3d11_postprocess
+#define fpv_gfx_draw gfx_fpv_d3d11_draw
+#define fpv_gfx_video gfx_fpv_d3d11_video
+#define fpv_gfx_save_bmp gfx_fpv_d3d11_save_bmp
 #else
-#define gfx_fpv_gl_postprocess(...)
-#define gfx_fpv_gl_draw(...)
-#define gfx_fpv_gl_video(...) 0
+#define fpv_gfx_postprocess(...)
+#define fpv_gfx_draw(...)
+#define fpv_gfx_video(...) 0
+#endif
+#ifdef WAPI_DXGI
+#include "pc/gfx/gfx_dxgi_fpv.h" // the cursor and the relative mouse in a Win32 window
 #endif
 #include "fpv_sm64.h"
 #if defined(__has_include)
@@ -1626,10 +1643,11 @@ void fpv_sm64_init(void) {
     cfg.host_name = "sm64ex-fpv";
     cfg.host_build = FPV_HOST_BUILD;
     cfg.host_url = "https://github.com/hammerill/sm64ex-fpv";
-#if defined(RAPI_GL) && !defined(TARGET_VITA) // the Vita's GPU cannot run the video feed
-    cfg.flags |= FPV_INIT_VIDEO_FEED; // the OpenGL renderer draws the video feed (fpv_video_gl2.h)
-#elif !defined(RAPI_GL)
-    cfg.flags |= FPV_INIT_NO_LENS_DISTORTION; // only the OpenGL renderer draws the fisheye
+#if defined(FPV_GFX) && !defined(TARGET_VITA) // the Vita's GPU cannot run the video feed
+    // the OpenGL renderer draws the video feed with fpv_video_gl2.h, Direct3D 11 with fpv_video_d3d11.h
+    cfg.flags |= FPV_INIT_VIDEO_FEED;
+#elif !defined(FPV_GFX)
+    cfg.flags |= FPV_INIT_NO_LENS_DISTORTION; // only the OpenGL and Direct3D 11 renderers draw the fisheye
 #endif
 #ifdef FPV_BF_CONFIG
     set_default_bf_config(); // before init: the drone init creates starts from it too
@@ -3040,7 +3058,7 @@ s32 fpv_sm64_ear_position(Vec3f world, Vec3f out) {
 // libfpv's video feed renderer draws the goggles: the player has one of its effects on (F8 >
 // Camera > "Video feed"). After a kamikaze blast with the noise off, the static is ours to paint.
 static s32 video_feed_view(void) {
-#ifndef RAPI_GL
+#ifndef FPV_GFX
     return FALSE;
 #endif
     u32 flags = sFrame.video_feed.flags;
@@ -3096,13 +3114,13 @@ s32 fpv_sm64_view_rotation(Mat4 rot, f32 *fov) {
 static s32 sOsdDrawn; // the video feed drew the OSD this frame
 
 void fpv_sm64_gfx_scene_done(int width, int height) {
-#ifndef RAPI_GL
+#ifndef FPV_GFX
     return;
 #endif
     if (!goggles_view()) return;
     // the goggles as libfpv's video feed draws them, the OSD included (an analog OSD goes into
     // the signal and gets its noise); the game's HUD still comes on top
-    if (video_feed_view() && gfx_fpv_gl_video(&sFrame, width, height)) {
+    if (video_feed_view() && fpv_gfx_video(&sFrame, width, height)) {
         sOsdDrawn = TRUE;
         return;
     }
@@ -3114,14 +3132,10 @@ void fpv_sm64_gfx_scene_done(int width, int height) {
     if (sBoom == BOOM_SIGNAL_LOST) lost = 1.0f; // the video transmitter went up with the drone
 #endif
     s32 noise = (sFrame.video_feed.flags & FPV_VIDEO_FEED_NOISE) != 0;
-    gfx_fpv_gl_postprocess(width, height, c->distortion_k1, c->distortion_k2, c->distortion_zoom,
+    fpv_gfx_postprocess(width, height, c->distortion_k1, c->distortion_k2, c->distortion_zoom,
                            noise ? sFrame.video.noise : 0.0f, noise ? sFrame.video.breakup : 0.0f,
                            sFrame.video.is_digital ? 0.0f : 1.0f, lost, sTime);
 }
-
-#ifdef RAPI_GL
-void gfx_fpv_gl_save_bmp(const char *path, int width, int height);
-#endif
 
 #ifdef TARGET_VITA
 // No keyboard: the system's on-screen keyboard (SDL shows the IME dialog) types into the overlay's
@@ -3152,7 +3166,7 @@ void fpv_sm64_gfx_frame_begin(int width, int height) {
 #endif
 
 void fpv_sm64_gfx_frame_done(int width, int height) {
-#ifndef RAPI_GL
+#ifndef FPV_GFX
     return;
 #endif
 #ifdef TARGET_VITA
@@ -3165,7 +3179,7 @@ void fpv_sm64_gfx_frame_done(int width, int height) {
     last = now;
     // (after the blast, libfpv blanks the OSD over the static)
     if (goggles_view() && !sOsdDrawn) {
-        gfx_fpv_gl_draw(fpv_osd_draw_data(&sFrame, (float) width, (float) height, FPV_OSD_STYLE_ANALOG), width,
+        fpv_gfx_draw(fpv_osd_draw_data(&sFrame, (float) width, (float) height, FPV_OSD_STYLE_ANALOG), width,
                         height);
     }
     sOsdDrawn = FALSE;
@@ -3176,20 +3190,28 @@ void fpv_sm64_gfx_frame_done(int width, int height) {
                && !fpv_overlay_wants_input();
     if (look != sMouseLook) {
         sMouseLook = look;
+#ifdef WAPI_DXGI
+        gfx_dxgi_fpv_relative_mouse(look);
+#else
         SDL_SetRelativeMouseMode(look ? SDL_TRUE : SDL_FALSE);
+#endif
     }
 #endif
     // the game hides the cursor in fullscreen; the overlay needs it. Either way it hides after 3 s still
     s32 cursor = (fpv_overlay_is_open() || !configWindow.fullscreen) && sMouseTick &&
                  now - sMouseTick < 3 * SDL_GetPerformanceFrequency();
     if (sMouseLook) cursor = FALSE;
+#ifdef WAPI_DXGI
+    gfx_dxgi_fpv_show_cursor(cursor);
+#else
     if (cursor != (SDL_ShowCursor(SDL_QUERY) == SDL_ENABLE)) SDL_ShowCursor(cursor ? SDL_ENABLE : SDL_DISABLE);
+#endif
     fpv_overlay_set_display((float) width, (float) height, height > 900 ? (float) height / 900.0f : 1.0f);
-    gfx_fpv_gl_draw(fpv_overlay_render(dt), width, height);
+    fpv_gfx_draw(fpv_overlay_render(dt), width, height);
 #ifdef TARGET_VITA
     vita_text_input();
 #endif
-#ifdef RAPI_GL
+#ifdef FPV_GFX
     // test runs: screenshots of the game camera, then at fixed points of the scripted flight
     static const float shots[] = { 2.0f, 5.5f, 7.0f, 9.0f };
     static int shotIdx;
@@ -3198,7 +3220,7 @@ void fpv_sm64_gfx_frame_done(int width, int height) {
     if (sTestLevel && !sActive && sTestDeploys == 0 && sTestLevelFrames >= 30 && !marioShot) {
         char path[SYS_MAX_PATH];
         snprintf(path, sizeof(path), "%s/fpv_shot_mario.bmp", sys_user_path());
-        gfx_fpv_gl_save_bmp(path, width, height);
+        fpv_gfx_save_bmp(path, width, height);
         test_log("screenshot %s", path);
         marioShot = 1;
     }
@@ -3208,13 +3230,13 @@ void fpv_sm64_gfx_frame_done(int width, int height) {
     if (sTestLevel && sBoom != BOOM_NONE && boomShot < 2 && sBoomFrames >= (boomShot ? 25u : 8u)) {
         char path[SYS_MAX_PATH];
         snprintf(path, sizeof(path), "%s/fpv_shot_boom%d.bmp", sys_user_path(), boomShot++);
-        gfx_fpv_gl_save_bmp(path, width, height);
+        fpv_gfx_save_bmp(path, width, height);
         test_log("screenshot %s", path);
     }
     if (sTestLevel && sDetonations > 0 && sBoom == BOOM_NONE && afterFrames >= 0 && ++afterFrames > 5) {
         char path[SYS_MAX_PATH];
         snprintf(path, sizeof(path), "%s/fpv_shot_after.bmp", sys_user_path());
-        gfx_fpv_gl_save_bmp(path, width, height);
+        fpv_gfx_save_bmp(path, width, height);
         test_log("screenshot %s, mario action 0x%x", path, gMarioState->action);
         afterFrames = -1;
     }
@@ -3222,7 +3244,7 @@ void fpv_sm64_gfx_frame_done(int width, int height) {
     if (sTestLevel && sActive && !sReplay && shotIdx < 4 && sTestTime >= shots[shotIdx]) {
         char path[SYS_MAX_PATH];
         snprintf(path, sizeof(path), "%s/fpv_shot%d.bmp", sys_user_path(), shotIdx);
-        gfx_fpv_gl_save_bmp(path, width, height);
+        fpv_gfx_save_bmp(path, width, height);
         sTestShotSim[shotIdx] = sFrame.sim_time;
         test_log("screenshot %s at sim %.3f", path, sFrame.sim_time);
         shotIdx++;
@@ -3231,7 +3253,7 @@ void fpv_sm64_gfx_frame_done(int width, int height) {
     if (sTestGhost && sGhostObj != NULL && sTestDeploys == 3 && sTestTime >= 5.5f && !ghostShot) {
         char path[SYS_MAX_PATH];
         snprintf(path, sizeof(path), "%s/fpv_shot_ghost.bmp", sys_user_path());
-        gfx_fpv_gl_save_bmp(path, width, height);
+        fpv_gfx_save_bmp(path, width, height);
         test_log("screenshot %s, ghost at %.0f %.0f %.0f", path, sFrame.ghost.position[0], sFrame.ghost.position[1],
                  sFrame.ghost.position[2]);
         ghostShot = 1;
@@ -3242,7 +3264,7 @@ void fpv_sm64_gfx_frame_done(int width, int height) {
         && sFrame.sim_time >= sTestShotSim[replayShot]) {
         char path[SYS_MAX_PATH];
         snprintf(path, sizeof(path), "%s/fpv_shot_replay%d.bmp", sys_user_path(), replayShot);
-        gfx_fpv_gl_save_bmp(path, width, height);
+        fpv_gfx_save_bmp(path, width, height);
         test_log("screenshot %s at sim %.3f (world %d)", path, sFrame.sim_time, sWorldStatus);
         replayShot++;
     }

@@ -362,6 +362,14 @@ static void vita_init(void) {
 }
 #endif
 
+#ifdef _WIN32
+// Laptops with two GPUs (NVIDIA Optimus, AMD PowerXpress): the drivers run an exe that exports
+// these on the dedicated GPU, not the integrated one. It is faster there, and NVIDIA's overlay
+// (ShadowPlay / Instant Replay) only records games that render on the NVIDIA GPU.
+__declspec(dllexport) unsigned long NvOptimusEnablement = 1;
+__declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
+#endif
+
 int main(int argc, char *argv[]) {
 #ifdef TARGET_VITA
     vita_init();
