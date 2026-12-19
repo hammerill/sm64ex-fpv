@@ -179,7 +179,10 @@ struct FontTex {
     uint32_t revision;
     int w, h;
 };
-static FontTex sFonts[2] = { { FPV_TEXTURE_OVERLAY_FONT, NULL, NULL, 0, 0, 0 }, { FPV_TEXTURE_OSD_FONT, NULL, NULL, 0, 0, 0 } };
+static FontTex sFonts[3] = { { FPV_TEXTURE_OVERLAY_FONT, NULL, NULL, 0, 0, 0 },
+                             { FPV_TEXTURE_OSD_FONT, NULL, NULL, 0, 0, 0 },
+                             { FPV_TEXTURE_OSD_FONT_HD, NULL, NULL, 0, 0, 0 } };
+static const int FONT_COUNT = (int) (sizeof(sFonts) / sizeof(sFonts[0]));
 
 static ID3DBlob *compile(const char *src, const char *entry, const char *target) {
     ID3DBlob *blob = NULL, *errors = NULL;
@@ -367,7 +370,7 @@ extern "C" void gfx_fpv_d3d11_postprocess(int width, int height, float k1, float
 }
 
 static ID3D11ShaderResourceView *font_texture(ID3D11Device *dev, ID3D11DeviceContext *ctx, uint64_t id) {
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < FONT_COUNT; i++) {
         FontTex *f = &sFonts[i];
         if (f->id != id) continue;
         fpv_texture t;
@@ -450,7 +453,8 @@ static void draw_lists(const Targets *t, const fpv_draw_data *data, int width, i
             ctx->RSSetScissorRects(1, &sc);
             ID3D11ShaderResourceView *srv = font_texture(t->dev, ctx, cmd->texture_id);
             ctx->PSSetShaderResources(0, 1, &srv);
-            // the OSD's font is pixel art (libfpv's fpv_render_gl3.h samples it nearest)
+            // the analog OSD's font is pixel art (libfpv's fpv_render_gl3.h samples it nearest); the HD OSD's
+            // font (FPV_TEXTURE_OSD_FONT_HD) is smooth, linear like the overlay's
             ctx->PSSetSamplers(0, 1, cmd->texture_id == FPV_TEXTURE_OSD_FONT ? &sPoint : &sLinear);
             ctx->DrawIndexed(cmd->index_count, cmd->index_offset, (INT) cmd->vertex_offset);
         }

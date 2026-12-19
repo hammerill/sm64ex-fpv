@@ -31,7 +31,8 @@ TARGET_WEB ?= 0
 TARGET_VITA ?= 0
 VITA_APPNAME ?= SM64 FPV
 VITA_TITLEID ?= SMFP00064
-VITA_VERSION ?= 01.00
+# APP_VER, which param.sfo requires: fixed, the mod has no version number (the About tab names the build)
+VITA_VERSION := 01.00
 
 # Makeflag to enable OSX fixes
 OSX_BUILD ?= 0
@@ -687,14 +688,16 @@ ifeq ($(FPV_DRONE),1)
     CC_CHECK += -DFPV_BF_CONFIG='"$(FPV_BF_CONFIG_PATH)"'
     CFLAGS += -DFPV_BF_CONFIG='"$(FPV_BF_CONFIG_PATH)"'
   endif
-  # The build named in libfpv's F8 > About tab: the commit, whether the tree was dirty and the
-  # branch, read on every make run. The header is only rewritten when that changes, so a new
-  # commit recompiles fpv_sm64.c without a clean build.
+  # The build named in libfpv's F8 > About tab, "build-42 (3f2a9c1e7b0d, dirty)": the CI run number
+  # (GitHub's GITHUB_RUN_NUMBER, FPV_BUILD_NUMBER to set it by hand; "dev" for a local build), the
+  # commit and whether the tree was dirty, read on every make run. The mod has no version number
+  # (libfpv docs/INTEGRATION.md "The About tab"): the commit says what was built. The header is only
+  # rewritten when that changes, so a new commit recompiles fpv_sm64.c without a clean build.
+  FPV_BUILD_NUMBER ?= $(GITHUB_RUN_NUMBER)
   FPV_GIT_COMMIT := $(shell git rev-parse --short=12 HEAD 2>/dev/null)
   FPV_GIT_DIRTY := $(shell git status --porcelain --untracked-files=no 2>/dev/null | head -c 1)
-  FPV_GIT_BRANCH := $(shell git rev-parse --abbrev-ref HEAD 2>/dev/null)
   FPV_COMMA := ,
-  FPV_HOST_BUILD := $(if $(FPV_GIT_COMMIT),$(FPV_GIT_COMMIT)$(if $(FPV_GIT_DIRTY),$(FPV_COMMA) dirty)$(if $(FPV_GIT_BRANCH), ($(FPV_GIT_BRANCH))),unknown)
+  FPV_HOST_BUILD := $(if $(FPV_BUILD_NUMBER),build-$(FPV_BUILD_NUMBER),dev)$(if $(FPV_GIT_COMMIT), ($(FPV_GIT_COMMIT)$(if $(FPV_GIT_DIRTY),$(FPV_COMMA) dirty)))
   FPV_BUILD_INFO := $(BUILD_DIR)/fpv_build_info.h
   FPV_BUILD_INFO_TEXT := \#define FPV_HOST_BUILD "$(FPV_HOST_BUILD)"
   $(shell mkdir -p $(BUILD_DIR); echo '$(FPV_BUILD_INFO_TEXT)' | cmp -s - $(FPV_BUILD_INFO) || echo '$(FPV_BUILD_INFO_TEXT)' > $(FPV_BUILD_INFO))
@@ -1219,7 +1222,9 @@ endif
 ifeq ($(OSX_BUILD),1)
 APP_NAME ?= SM64EX FPV
 APP_ICON ?= $(wildcard mac/AppIcon.*)
-APP_VERSION ?= 1.0
+# Info.plist's version, which macOS requires: fixed, the mod has no version number (the About tab
+# names the build)
+APP_VERSION := 1.0
 APP_BUNDLE := $(BUILD_DIR)/$(APP_NAME).app
 
 app: $(EXE)

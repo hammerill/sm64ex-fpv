@@ -194,7 +194,12 @@ struct FontTex {
     uint32_t revision;
     bool valid;
 };
-static struct FontTex sFonts[2] = { { FPV_TEXTURE_OVERLAY_FONT, 0, 0, false }, { FPV_TEXTURE_OSD_FONT, 0, 0, false } };
+// all linear: the analog OSD font's quads are one texel each, so it draws the same as nearest, and the HD
+// OSD font (an HD VTX's canvas) is smooth
+static struct FontTex sFonts[3] = { { FPV_TEXTURE_OVERLAY_FONT, 0, 0, false },
+                                    { FPV_TEXTURE_OSD_FONT, 0, 0, false },
+                                    { FPV_TEXTURE_OSD_FONT_HD, 0, 0, false } };
+#define FONT_COUNT ((int) (sizeof(sFonts) / sizeof(sFonts[0])))
 
 static void init(void) {
     if (sInited) return;
@@ -219,7 +224,7 @@ static void init(void) {
     glBindBuffer(GL_ARRAY_BUFFER, sPostVbo);
     glBufferData(GL_ARRAY_BUFFER, sizeof(tri), tri, GL_STATIC_DRAW);
     glGenTextures(1, &sSceneTex);
-    for (int i = 0; i < 2; i++) glGenTextures(1, &sFonts[i].tex);
+    for (int i = 0; i < FONT_COUNT; i++) glGenTextures(1, &sFonts[i].tex);
 }
 
 // the game's shader programs may have any vertex attribute enabled; ours use 0..2
@@ -382,7 +387,7 @@ bool gfx_fpv_gl_video(const fpv_frame *frame, int width, int height) {
 }
 
 static GLuint font_texture(uint64_t id) {
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < FONT_COUNT; i++) {
         struct FontTex *f = &sFonts[i];
         if (f->id != id) continue;
         fpv_texture t;

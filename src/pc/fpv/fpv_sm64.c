@@ -208,6 +208,7 @@ static u32 sDetonations;
 #endif
 
 // --- self test (SM64_FPV_TEST=<level>[,chase|los]) --------------------------------------------
+// (,preset=<quad's name or file name> flies that quad, e.g. freestyler-hd-5 for the HD OSD)
 // Boots through the debug level select into <level>, deploys the drone, flies a
 // scripted autopilot and logs telemetry to <user path>/fpv_test.log, so a build
 // can be checked without touching the keyboard.
@@ -247,6 +248,7 @@ static s32 sTestGhost;        // the second flight flies with the first as a gho
 static s32 sTestReplayTries;
 static double sTestShotSim[4]; // the live screenshots' sim_time: the replay's are taken at the same moments
 static u32 sTestCensus;        // the live world when the replay began
+static char sTestPreset[64];   // preset=<name or file name>: the quad the test flies (freestyler-hd-5: the HD OSD)
 
 static void test_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 struct fpv_camera;
@@ -1659,6 +1661,14 @@ void fpv_sm64_init(void) {
         return;
     }
     test_log("libfpv %s ready, data dir %s, build %s", fpv_version_string(), dir, FPV_HOST_BUILD);
+#ifdef FPV_GFX
+    {
+        // the OpenGL and Direct3D 11 renderers draw the HD OSD font (texture id 3, linear): asking for it
+        // once makes libfpv draw an HD VTX's 53 x 20 canvas in it instead of the analog font
+        fpv_texture hdFont;
+        fpv_texture_get(FPV_TEXTURE_OSD_FONT_HD, &hdFont);
+    }
+#endif
     fpv_world_init(FPV_HOST_BUILD); // the level in the flight recordings
     // Mario stands in at the drone and plays the piloting pose; the player can turn either off
     // and change the distances in F8 > Fly > Pilot
@@ -1698,6 +1708,13 @@ void fpv_sm64_init(void) {
         sTestReplay = strstr(test, "replay") != NULL;
         sTestReplayPilot = strstr(test, "replay=pilot") != NULL;
         sTestGhost = strstr(test, "ghost") != NULL;
+        if (strstr(test, "preset=")) {
+            const char *v = strstr(test, "preset=") + 7;
+            size_t n = strcspn(v, ",");
+            if (n >= sizeof(sTestPreset)) n = sizeof(sTestPreset) - 1;
+            memcpy(sTestPreset, v, n);
+            sTestPreset[n] = '\0';
+        }
         if (sTestPilot) sTestCam = CAM_CHASE; // no lens pass or OSD
         if (sTestPilot && strstr(test, "pilot=")) sTestPilotYaw = atof(strstr(test, "pilot=") + 6) * (3.14159265f / 180.0f);
 #ifdef LIBFPV_KAMIKAZE
@@ -1875,6 +1892,7 @@ static void deploy(struct MarioState *m) {
     desc.pilot_position[0] = m->pos[0];
     desc.pilot_position[1] = m->pos[1];
     desc.pilot_position[2] = m->pos[2];
+    if (sTestPreset[0]) desc.preset = sTestPreset;
 
     if (fpv_drone_create(&desc, &sDrone) != FPV_OK) {
         fprintf(stderr, "fpv: drone: %s\n", fpv_last_error());
