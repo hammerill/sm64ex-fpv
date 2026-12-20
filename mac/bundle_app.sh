@@ -49,7 +49,9 @@ while [ -n "$todo" ]; do
             [ -f "$src" ] || { echo "bundle_app: can't find $dep" >&2; exit 1; }
             cp "$src" "$FW/$lib"
             chmod u+w "$FW/$lib"
-            codesign --remove-signature "$FW/$lib"
+            # no codesign --remove-signature: on some dylibs (Homebrew's SDL2
+            # 2.32) it leaves __LINKEDIT in a state install_name_tool refuses.
+            # Editing a signed dylib just voids its signature, redone below.
             install_name_tool -id "@rpath/$lib" "$FW/$lib"
             todo="${todo:+$todo:}$FW/$lib"
         fi

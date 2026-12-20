@@ -29,8 +29,9 @@ permissions:
 jobs:
   build:
     # Linux builds on the oldest supported Ubuntu so the binary runs on older
-    # glibc; Windows (MinGW) and the Vita (VitaSDK) are cross-compiled there.
-    runs-on: ${{ inputs.platform == 'macos' && 'macos-15' || 'ubuntu-22.04' }}
+    # glibc; Windows (MinGW, 22.04's lacks timeapi.h) and the Vita (VitaSDK)
+    # are cross-compiled on 24.04.
+    runs-on: ${{ inputs.platform == 'macos' && 'macos-15' || inputs.platform == 'linux' && 'ubuntu-22.04' || 'ubuntu-24.04' }}
     timeout-minutes: 60
     env:
       BUILD_SERVER: ${{ inputs.server }}
