@@ -88,7 +88,8 @@ jobs:
         if: inputs.platform == 'linux'
         run: |
           sudo apt-get install -y --no-install-recommends libsdl2-dev libglew-dev libgl-dev \
-            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev libxkbcommon-dev \
+            pkg-config libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev libxkbcommon-dev \
+            libdrm-dev libgbm-dev \
             libwayland-dev wayland-protocols libegl-dev libasound2-dev libpulse-dev libudev-dev libdbus-1-dev
 
       - name: MinGW-w64, SDL2 and GLEW
@@ -116,7 +117,8 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/vitasdk/vdpm "$RUNNER_TEMP/vdpm"
           (cd "$RUNNER_TEMP/vdpm" && ./bootstrap-vitasdk.sh)
-          "$VITASDK/bin/vdpm" vitaGL sdl2_vitagl
+          # through pacman: `vdpm install` asks "Proceed?" and stops without a terminal
+          "$VITASDK/bin/vdpm" pacman -- -Sy --needed --noconfirm vitaGL sdl2_vitagl
 
       - name: Homebrew packages
         if: inputs.platform == 'macos'
