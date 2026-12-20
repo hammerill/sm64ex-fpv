@@ -1,0 +1,136 @@
+# One player's build from their own ROM, for libfpv.com's "Build from your
+# ROM" page (tools/rom-build/README.md). The site dispatches this workflow
+# with the job's id and platform; tools/rom-build/build.sh then fetches the
+# ROM from the site, builds and uploads the package back to it. Nothing is
+# kept on GitHub: no artifacts, and the log shows no ROM data.
+#
+# Secrets: ROM_BUILD_SECRET, the same value as the site's LIBFPV_BUILDS_SECRET.
+name: ROM build
+
+run-name: ROM build for ${{ inputs.platform }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      job:
+        description: The job's id on the site
+        required: true
+      platform:
+        description: What to build for
+        type: choice
+        options: [windows, linux, macos, vita]
+      server:
+        description: The site that holds the job
+        default: https://libfpv.com
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # Linux builds on the oldest supported Ubuntu so the binary runs on older
+    # glibc; Windows (MinGW) and the Vita (VitaSDK) are cross-compiled there.
+    runs-on: ${{ inputs.platform == 'macos' && 'macos-14' || 'ubuntu-22.04' }}
+    timeout-minutes: 60
+    env:
+      BUILD_SERVER: ${{ inputs.server }}
+      BUILD_JOB: ${{ inputs.job }}
+      BUILD_PLATFORM: ${{ inputs.platform }}
+      BUILD_SECRET: ${{ secrets.ROM_BUILD_SECRET }}
+      BUILD_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      LIBFPV_DIR: ${{ github.workspace }}/libfpv
+      MINGW_DEPS: ${{ github.workspace }}/mingw-deps
+      VITASDK: ${{ github.workspace }}/vitasdk
+    steps:
+      - name: Tell the site the build started
+        run: |
+          case "$BUILD_JOB" in *[!A-Za-z0-9_-]* | "") echo "bad job id" >&2; exit 1 ;; esac
+          curl -fsS --retry 4 --retry-all-errors --max-time 30 -o /dev/null \
+            -H "Authorization: Bearer $BUILD_SECRET" -H 'Content-Type: application/json' \
+            --data "{\"state\":\"building\",\"step\":\"start\",\"runUrl\":\"$BUILD_RUN_URL\"}" \
+            "$BUILD_SERVER/api/builds/$BUILD_JOB/status"
+
+      # side by side, like a local checkout
+      - uses: actions/checkout@v4
+        with:
+          path: sm64ex-fpv
+
+      - uses: actions/checkout@v4
+        with:
+          repository: hammerill/libfpv
+          path: libfpv
+          submodules: true    # not recursive: SimITL's nested ones are SSH
+
+      # libfpv takes most of the build: keep its library per commit and platform
+      # (build.sh uses a libfpv already built in build/<platform>)
+      - id: libfpv
+        run: |
+          echo "sha=$(git -C libfpv rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          case "$BUILD_PLATFORM" in
+            windows) echo dir=win ;; linux) echo dir=linux ;; macos) echo dir=mac ;; vita) echo dir=vita ;;
+          esac >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            libfpv/build/${{ steps.libfpv.outputs.dir }}/libfpv*
+            libfpv/build/${{ steps.libfpv.outputs.dir }}/CMakeCache.txt
+          key: rom-build-libfpv-${{ inputs.platform }}-${{ steps.libfpv.outputs.sha }}
+
+      # the game's tools under tools/ are always native Linux programs
+      - name: Build tools
+        if: inputs.platform != 'macos'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential python3 zip   # CMake: the runner image's own (Ubuntu 22.04's is older than libfpv's 3.24)
+
+      # SDL2 for the game; the X11, Wayland and audio headers for libfpv's embedded SDL3
+      - name: Linux libraries
+        if: inputs.platform == 'linux'
+        run: |
+          sudo apt-get install -y --no-install-recommends libsdl2-dev libglew-dev libgl-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev libxkbcommon-dev \
+            libwayland-dev wayland-protocols libegl-dev libasound2-dev libpulse-dev libudev-dev libdbus-1-dev
+
+      - name: MinGW-w64, SDL2 and GLEW
+        if: inputs.platform == 'windows'
+        run: |
+          # as in README.md, "Windows"
+          sudo apt-get install -y --no-install-recommends mingw-w64
+          cd "$(mktemp -d)"
+          curl -fsSL https://github.com/libsdl-org/SDL/releases/download/release-2.32.8/SDL2-devel-2.32.8-mingw.tar.gz | tar xz
+          make -C SDL2-2.32.8 cross CROSS_PATH="$MINGW_DEPS"
+          curl -fsSL https://github.com/nigels-com/glew/releases/download/glew-2.1.0/glew-2.1.0.tgz | tar xz
+          x86_64-w64-mingw32-gcc -O2 -DGLEW_STATIC -DGLEW_NO_GLU -Iglew-2.1.0/include -c glew-2.1.0/src/glew.c -o glew.o
+          x86_64-w64-mingw32-ar rcs "$MINGW_DEPS/x86_64-w64-mingw32/lib/libglew32.a" glew.o
+
+      - name: VitaSDK cache
+        if: inputs.platform == 'vita'
+        id: vitasdk-cache
+        uses: actions/cache@v4
+        with:
+          path: vitasdk
+          key: rom-build-vitasdk-${{ hashFiles('sm64ex-fpv/.github/workflows/rom-build.yml') }}
+
+      - name: VitaSDK, vitaGL and SDL2 for vitaGL
+        if: inputs.platform == 'vita' && steps.vitasdk-cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 https://github.com/vitasdk/vdpm "$RUNNER_TEMP/vdpm"
+          (cd "$RUNNER_TEMP/vdpm" && ./bootstrap-vitasdk.sh)
+          "$VITASDK/bin/vdpm" vitaGL sdl2_vitagl
+
+      - name: Homebrew packages
+        if: inputs.platform == 'macos'
+        run: brew install sdl2
+
+      - name: Build
+        working-directory: sm64ex-fpv
+        run: tools/rom-build/build.sh
+
+      # build.sh reports its own failures; this catches the steps before it
+      - name: Tell the site the build failed
+        if: failure() || cancelled()
+        run: |
+          curl -fsS --retry 4 --retry-all-errors --max-time 30 -o /dev/null \
+            -H "Authorization: Bearer $BUILD_SECRET" -H 'Content-Type: application/json' \
+            --data "{\"state\":\"failed\",\"step\":\"setup\",\"runUrl\":\"$BUILD_RUN_URL\"}" \
+            "$BUILD_SERVER/api/builds/$BUILD_JOB/status" || true
