@@ -30,7 +30,7 @@ jobs:
   build:
     # Linux builds on the oldest supported Ubuntu so the binary runs on older
     # glibc; Windows (MinGW) and the Vita (VitaSDK) are cross-compiled there.
-    runs-on: ${{ inputs.platform == 'macos' && 'macos-14' || 'ubuntu-22.04' }}
+    runs-on: ${{ inputs.platform == 'macos' && 'macos-15' || 'ubuntu-22.04' }}
     timeout-minutes: 60
     env:
       BUILD_SERVER: ${{ inputs.server }}

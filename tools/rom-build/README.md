@@ -12,7 +12,7 @@ builds run here:
 - `.github/workflows/rom-build.yml`: the site dispatches it for each job
   (`workflow_dispatch` with the job's id, the platform and the site's
   address). Linux, Windows (MinGW) and the Vita (VitaSDK) build on Ubuntu
-  22.04, macOS on a `macos-14` (Apple Silicon) runner. libfpv's library is
+  22.04, macOS on a `macos-15` (Apple Silicon) runner. libfpv's library is
   cached per libfpv commit and platform, and VitaSDK too.
 - `build.sh`: what the workflow runs. It reports each step to the site,
   fetches the ROM (checking its SHA-1), builds libfpv when it isn't built yet
