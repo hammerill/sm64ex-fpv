@@ -611,9 +611,11 @@ else ifeq ($(SDL1_USED),1)
 endif
 
 ifeq ($(TARGET_VITA),1)
-  # VitaSDK has no sdl2-config: its pkg-config
-  BACKEND_CFLAGS += $(shell $(CROSS)pkg-config --cflags sdl2)
-  BACKEND_LDFLAGS += $(shell $(CROSS)pkg-config --libs sdl2)
+  # VitaSDK has no sdl2-config: its pkg-config. By its path: before make 4.4,
+  # $(shell) doesn't see the PATH exported above.
+  VITA_PKGCONFIG := $(if $(VITASDK),$(VITASDK)/bin/)$(CROSS)pkg-config
+  BACKEND_CFLAGS += $(shell $(VITA_PKGCONFIG) --cflags sdl2)
+  BACKEND_LDFLAGS += $(shell $(VITA_PKGCONFIG) --libs sdl2)
   # vitaGL's GLSL extensions; sdl2_vitagl's pkg-config leaves them out
   BACKEND_LDFLAGS += -lSceShaccCgExt -ltaihen_stub
 else ifneq ($(SDL1_USED)$(SDL2_USED),00)

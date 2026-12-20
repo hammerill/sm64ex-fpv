@@ -82,7 +82,7 @@ jobs:
         if: inputs.platform != 'macos'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential python3 zip   # CMake: the runner image's own (Ubuntu 22.04's is older than libfpv's 3.24)
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config python3 zip   # CMake: the runner image's own (Ubuntu 22.04's is older than libfpv's 3.24)
 
       # SDL2 for the game; the X11, Wayland and audio headers for libfpv's embedded SDL3
       - name: Linux libraries

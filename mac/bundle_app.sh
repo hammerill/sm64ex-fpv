@@ -80,7 +80,7 @@ fi
 
 # sign last: any change to the bundle afterwards breaks the signature
 for lib in "$FW"/*; do
-    [ -f "$lib" ] && codesign --sign - "$lib"
+    [ -f "$lib" ] && codesign --force --sign - "$lib"
 done
 codesign --sign - "$APP"
 echo "bundle_app: built $APP"
