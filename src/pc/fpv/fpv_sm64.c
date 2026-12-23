@@ -52,8 +52,10 @@
 #include "game/level_update.h"
 #include "game/main.h"
 #include "game/mario.h"
+#include "game/mario_misc.h"
 #include "game/memory.h"
 #include "game/object_helpers.h"
+#include "game/rendering_graph_node.h"
 #include "game/object_list_processor.h"
 #include "game/spawn_sound.h"
 #include "level_table.h"
@@ -116,6 +118,7 @@ u32 attack_object(struct Object *o, s32 interaction);
 #define MAT_DEFAULT 0
 #define MAT_LAVA 1
 #define MAT_NONE 2
+#define MAT_PLATFORM 3 // object platforms: they carry the drone as they carry Mario
 
 // CAM_FPV shows frame.camera: the goggles, or in a replay the camera the player picked for it
 // (the goggles or the free camera)
@@ -179,6 +182,9 @@ static s32 sWorldStatus = -1;    // fpv_world_replay's answer this game frame (-
 static s32 sAfterReplay;         // the frames were a replay's: no sweep from where it ended
 static s32 sMouseLook;           // the replay's free camera has the mouse (relative mode)
 static s32 sReplayFromPilot;     // the replay started in the pilot view: back to it at its end
+// The way Mario faces for the ear: the player's, taken while Mario is theirs (the pilot view, and
+// at launch). While he pilots, the pose turns him to watch the drone; that is kept out of it.
+static s16 sEarYaw;
 static struct Object *sGhostObj; // the ghost (F8 > Replay > "Fly with it")
 static Mat4 sGhostMtx;
 
@@ -638,7 +644,7 @@ static Gfx *geo_fpv_radio(s32 callContext, UNUSED struct GraphNode *node, UNUSED
     }
 
     gDPPipeSync(g++);
-    gSPClearGeometryMode(g++, G_LIGHTING | G_CULL_BACK);
+    gSPClearGeometryMode(g++, G_LIGHTING | G_CULL_BOTH);
     gSPTexture(g++, 0xFFFF, 0xFFFF, 0, G_TX_RENDERTILE, G_OFF);
     gDPSetCombineMode(g++, G_CC_SHADE, G_CC_SHADE);
     for (int b = 0; b < n; b++) {
@@ -648,7 +654,10 @@ static Gfx *geo_fpv_radio(s32 callContext, UNUSED struct GraphNode *node, UNUSED
             gSP2Triangles(g++, o, o + 1, o + 2, 0, o, o + 2, o + 3, 0);
         }
     }
-    gSPSetGeometryMode(g++, G_LIGHTING | G_CULL_BACK);
+    // the culling of the Mario holding it: the mirror's is inside out (x scale -1) and culls the
+    // front faces (geo_mirror_mario_backface_culling). Back culling there on top of it would cull
+    // both sides of the rest of him: his legs, drawn after his hands, vanished from the mirror.
+    gSPSetGeometryMode(g++, G_LIGHTING | (gCurGraphNodeObject == &gMirrorMario ? G_CULL_FRONT : G_CULL_BACK));
     gSPEndDisplayList(g++);
     return dl;
 }
@@ -827,6 +836,7 @@ static u32 create_solid_mesh(const s16 *data) {
             idx[numTris * 3 + 1] = (u32) p[1];
             idx[numTris * 3 + 2] = (u32) p[2];
             mats[numTris] = material_for_surface(type);
+            if (mats[numTris] == MAT_DEFAULT) mats[numTris] = MAT_PLATFORM;
             numTris++;
         }
     }
@@ -1685,6 +1695,11 @@ void fpv_sm64_init(void) {
     fpv_material none = { 0.2f, 0.6f, FPV_MATERIAL_NO_COLLISION | FPV_MATERIAL_TRANSPARENT_TO_VIDEO };
     fpv_material_set(MAT_LAVA, &lava);
     fpv_material_set(MAT_NONE, &none);
+    // SM64's platforms carry whatever stands on them, whatever their speed or turn: the
+    // rotating ring round the volcano turns its rim at up to 13 m/s, more than friction holds
+    // a quad at. A drone set down on one stays where it was put, as Mario does.
+    fpv_material platform = { 0.2f, 0.55f, FPV_MATERIAL_CARRIES };
+    fpv_material_set(MAT_PLATFORM, &platform);
     fpv_audio_configure(32000, 2);
     init_drone_nodes();
     init_radio();
@@ -1887,6 +1902,7 @@ static void deploy(struct MarioState *m) {
     fpv_drone_desc desc;
     fpv_drone_desc_defaults(&desc);
     place_spawn(m, desc.position, desc.rotation);
+    sEarYaw = m->faceAngle[1];
     // the pilot's feet: libfpv puts his eyes 1.6 m above them
     vec3f_copy(sPilotFeet, m->pos);
     desc.pilot_position[0] = m->pos[0];
@@ -2017,7 +2033,6 @@ static void to_pilot(void) {
 // is and takes up the radio once he stands still.
 static void back_to_drone(void) {
     sPilotView = FALSE;
-    fpv_audio_set_listener(NULL, NULL);
     play_sound(SOUND_MENU_CAMERA_ZOOM_IN, gDefaultSoundArgs);
     test_log("pilot view over: back to the drone");
 }
@@ -2394,15 +2409,33 @@ static void quat_from_view(const float f[3], const float u[3], float q[4]) {
     quat_from_matrix(m, q);
 }
 
-// Tells libfpv the view, and in the pilot view the game camera as the ear, so the drone pans to
-// where it is on screen; the pilot (Mario's feet) for the LOS camera, the video and RC links
+// Mario's head above his feet (his eyes), for the ear
+#define PILOT_HEAD_HEIGHT 120.0f
+
+// Mario's ear in the FPV and chase views, for the drone and the game's own sounds alike
+// (fpv_sm64_ear_position): his head, facing the way the player left him (sEarYaw), level
+static void mario_ear(struct MarioState *m, float pos[3], float r[3], float u[3], float f[3]) {
+    pos[0] = m->pos[0];
+    pos[1] = m->pos[1] + PILOT_HEAD_HEIGHT;
+    pos[2] = m->pos[2];
+    f[0] = sins(sEarYaw), f[1] = 0.0f, f[2] = coss(sEarYaw);
+    u[0] = 0.0f, u[1] = 1.0f, u[2] = 0.0f;
+    // right = forward x up
+    r[0] = -f[2], r[1] = 0.0f, r[2] = f[0];
+}
+
+// Tells libfpv the view and the ear (docs/INTEGRATION.md#audio). The pilot view: the game camera
+// (Lakitu), so the drone pans to where it is on screen as the game's sounds do. The FPV and chase
+// views: Mario (mario_ear), so a drone on his left is heard on the left wherever Lakitu's camera
+// is. The LOS view hears from libfpv's own camera, his eyes on the drone, whatever is passed.
+// Also the pilot (Mario's feet) for the LOS camera, the video and RC links.
 static void update_view_and_pilot(struct MarioState *m) {
     fpv_view view = current_view();
     if ((s32) view != sReportedView) {
         sReportedView = view;
         fpv_set_view(view);
-        if (view != FPV_VIEW_PILOT) fpv_audio_set_listener(NULL, NULL);
     }
+    if (!fpv_sm64_piloting()) sEarYaw = m->faceAngle[1];
     if (view == FPV_VIEW_PILOT) {
         float pos[3] = { gLakituState.curPos[0], gLakituState.curPos[1], gLakituState.curPos[2] };
         float f[3] = { gLakituState.curFocus[0] - pos[0], gLakituState.curFocus[1] - pos[1],
@@ -2420,6 +2453,11 @@ static void update_view_and_pilot(struct MarioState *m) {
                 fpv_audio_set_listener(pos, q);
             }
         }
+    } else {
+        float pos[3], r[3], u[3], f[3], q[4];
+        mario_ear(m, pos, r, u, f);
+        quat_from_view(f, u, q);
+        fpv_audio_set_listener(pos, q);
     }
     f32 dx = m->pos[0] - sPilotFeet[0], dy = m->pos[1] - sPilotFeet[1], dz = m->pos[2] - sPilotFeet[2];
     if (dx * dx + dy * dy + dz * dz > 1.0f) {
@@ -2644,7 +2682,6 @@ s32 fpv_sm64_replay_frozen(void) {
         sReplayFromPilot = sPilotView;
         if (sPilotView) {
             sPilotView = FALSE;
-            fpv_audio_set_listener(NULL, NULL);
             test_log("replay: from the pilot view, the drone's view");
         }
         if (sTestReplay) {
@@ -2867,7 +2904,10 @@ void fpv_sm64_frame_tick(void) {
     if (dt > 0.1f) dt = 0.1f;
     sTime += dt;
     if (fpv_drone_tick(sDrone, dt, &sFrame) != FPV_OK) return;
-    if (!sHaveFrame) {
+    // live frames only: a replay's sim_time is the recording's clock, which can be far behind
+    // sSpawnSimTime (a flight from before this launch), and the replay would be held at the spawn
+    // pose (libfpv docs/INTEGRATION.md#replays)
+    if (!sHaveFrame && !(sFrame.flags & FPV_DRONE_REPLAY)) {
         sWarmup += dt;
         if ((sFrame.sim_time - sSpawnSimTime < 0.05 && sWarmup < 0.5f)
             || (sFrame.position[0] == 0.0f && sFrame.position[1] == 0.0f && sFrame.position[2] == 0.0f)) {
@@ -2901,6 +2941,24 @@ void fpv_sm64_frame_tick(void) {
 
 s32 fpv_sm64_is_drone_object(struct Object *obj) {
     return sActive && obj != NULL && obj == sDroneObj;
+}
+
+s32 fpv_sm64_mirror_drone(f32 mirrorX, Mat4 out, struct GraphNode **model) {
+    if (!sActive || !sHaveFrame || sDroneObj == NULL || sDroneObj->header.gfx.sharedChild == NULL) return FALSE;
+#ifdef LIBFPV_KAMIKAZE
+    if (sBoom != BOOM_NONE || (sFrame.flags & FPV_DRONE_DETONATED)) return FALSE; // blown up
+#endif
+    // The reflection across the plane x = mirrorX turns the model inside out (a negative
+    // determinant, its triangles culled from the wrong side). The quad is symmetric left to
+    // right, so reflect it across its own left-right plane too: the same picture, a proper
+    // rotation. Rows are the body's axes in the world: negate the body's x axis (row 0), then
+    // every axis's world x.
+    mtxf_copy(out, sDroneMtx);
+    for (int k = 0; k < 3; k++) out[0][k] = -out[0][k];
+    for (int j = 0; j < 3; j++) out[j][0] = -out[j][0];
+    out[3][0] = 2.0f * mirrorX - out[3][0];
+    *model = sDroneObj->header.gfx.sharedChild;
+    return TRUE;
 }
 
 s32 fpv_sm64_drone_pose(Mat4 pose) {
@@ -3056,17 +3114,17 @@ s32 fpv_sm64_view_matrix(Mat4 view, Vec3f pos, Vec3f focus) {
 }
 
 // While libfpv hears the drone from the pilot (FPV_DRONE_HEARD_FROM_PILOT) in the FPV and chase
-// views, the game's own sounds are heard from there too: from the pilot's head facing the drone
-// (frame.los_camera). The line of sight and pilot views already render from there.
+// views, the game's own sounds are heard from there too: from the ear passed to libfpv there
+// (mario_ear: his head, facing the way his body faces), so they and the drone are on the same
+// sides. The line of sight and pilot views already render from the ear.
 // rendering_graph_node: the object at world position `world`, in the ear's camera space.
 s32 fpv_sm64_ear_position(Vec3f world, Vec3f out) {
     const fpv_camera *c = active_camera();
     if (c == NULL || !(sFrame.flags & FPV_DRONE_HEARD_FROM_PILOT)) return FALSE;
     if (c != &sFrame.camera && c != &sFrame.chase_camera) return FALSE;
-    float r[3], u[3], f[3];
-    camera_basis(&sFrame.los_camera, r, u, f);
-    float d[3] = { world[0] - sFrame.los_camera.position[0], world[1] - sFrame.los_camera.position[1],
-                   world[2] - sFrame.los_camera.position[2] };
+    float p[3], r[3], u[3], f[3];
+    mario_ear(gMarioState, p, r, u, f);
+    float d[3] = { world[0] - p[0], world[1] - p[1], world[2] - p[2] };
     out[0] = d[0] * r[0] + d[1] * r[1] + d[2] * r[2];
     out[1] = d[0] * u[0] + d[1] * u[1] + d[2] * u[2];
     out[2] = -(d[0] * f[0] + d[1] * f[1] + d[2] * f[2]);

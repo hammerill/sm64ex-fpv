@@ -63,6 +63,10 @@ s32 fpv_sm64_view_rotation(Mat4 rot, f32 *fov);
 // frame interpolation: the drone object, and its live world transform
 s32 fpv_sm64_is_drone_object(struct Object *obj);
 s32 fpv_sm64_drone_pose(Mat4 pose);
+// mario_misc's mirror: the drone's reflection in a mirror at x = mirrorX (its model and transform),
+// shown from every camera, the drone's own included (on board the drone is only hidden from its
+// own camera's direct view). FALSE: nothing to reflect.
+s32 fpv_sm64_mirror_drone(f32 mirrorX, Mat4 out, struct GraphNode **model);
 
 // gfx_pc (renderer thread = main thread): after the 3D scene, and at the end of the frame
 void fpv_sm64_gfx_scene_done(int width, int height);

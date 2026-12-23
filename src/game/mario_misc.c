@@ -594,6 +594,12 @@ Gfx *geo_switch_mario_hand_grab_pos(s32 callContext, struct GraphNode *b, Mat4 *
  * Geo node that creates a clone of Mario's geo node and updates it to becomes
  * a mirror image of the player.
  */
+#ifdef FPV_DRONE
+// the drone's reflection, beside Mario's (fpv_sm64_mirror_drone)
+static struct GraphNodeObject sMirrorDrone;
+static Mat4 sMirrorDroneMtx;
+#endif
+
 Gfx *geo_render_mirror_mario(s32 callContext, struct GraphNode *node, UNUSED Mat4 *c) {
     f32 mirroredX;
     struct Object *mario = gMarioStates->marioObj;
@@ -601,14 +607,42 @@ Gfx *geo_render_mirror_mario(s32 callContext, struct GraphNode *node, UNUSED Mat
     switch (callContext) {
         case GEO_CONTEXT_CREATE:
             init_graph_node_object(NULL, &gMirrorMario, NULL, gVec3fZero, gVec3sZero, gVec3fOne);
+#ifdef FPV_DRONE
+            init_graph_node_object(NULL, &sMirrorDrone, NULL, gVec3fZero, gVec3sZero, gVec3fOne);
+#endif
             break;
         case GEO_CONTEXT_AREA_LOAD:
             geo_add_child(node, &gMirrorMario.node);
+#ifdef FPV_DRONE
+            geo_add_child(node, &sMirrorDrone.node);
+#endif
             break;
         case GEO_CONTEXT_AREA_UNLOAD:
             geo_remove_child(&gMirrorMario.node);
+#ifdef FPV_DRONE
+            geo_remove_child(&sMirrorDrone.node);
+#endif
             break;
         case GEO_CONTEXT_RENDER:
+#ifdef FPV_DRONE
+        {
+            // the drone in the mirror, from every camera (its own FPV view too), while it is in
+            // the mirror's room (Mario's test below: past x = 1700)
+            struct GraphNode *model = NULL;
+            if (fpv_sm64_mirror_drone(MIRROR_X, sMirrorDroneMtx, &model)
+                && 2.0f * MIRROR_X - sMirrorDroneMtx[3][0] > 1700.0f) {
+                sMirrorDrone.sharedChild = model;
+                sMirrorDrone.unk18 = mario->header.gfx.unk18; // the area it is drawn in
+                vec3f_set(sMirrorDrone.pos, sMirrorDroneMtx[3][0], sMirrorDroneMtx[3][1], sMirrorDroneMtx[3][2]);
+                vec3f_set(sMirrorDrone.scale, 0.1f, 0.1f, 0.1f); // as the drone object's
+                // geo_process_object takes throwMatrix and clears it: set every frame
+                sMirrorDrone.throwMatrix = &sMirrorDroneMtx;
+                sMirrorDrone.node.flags |= GRAPH_RENDER_ACTIVE;
+            } else {
+                sMirrorDrone.node.flags &= ~GRAPH_RENDER_ACTIVE;
+            }
+        }
+#endif
             if (mario->header.gfx.pos[0] > 1700.0f) {
                 // TODO: Is this a geo layout copy or a graph node copy?
                 gMirrorMario.sharedChild = mario->header.gfx.sharedChild;
