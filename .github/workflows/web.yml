@@ -96,7 +96,7 @@ jobs:
 
       # The site holds the game built from the ROM, and a public repo's
       # artifacts can be downloaded by anyone, so it goes up encrypted, and
-      # `check` deletes it once it is deployed.
+      # `deployed` deletes it once it is deployed.
       - if: steps.rom.outputs.fetched == 'true'
         name: Encrypt
         env:
@@ -184,7 +184,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     # No deployment record here: a try that couldn't connect would be recorded
-    # as deployed. The `check` job makes it.
+    # as deployed. The `deployed` job makes it.
     environment: &deploy-environment
       name: web
       deployment: false
@@ -230,6 +230,18 @@ jobs:
           else
             exit "$rc"
           fi
+
+      # From the runner that just deployed: it has shown it can reach the
+      # server, which another runner might not.
+      - name: Check site
+        if: steps.deploy.outputs.deployed == 'true'
+        run: |
+          for i in $(seq 1 12); do
+            curl -fsS -o /dev/null https://sm64ex-fpv.hammerill.com && exit 0
+            sleep 5
+          done
+          echo "sm64ex-fpv.hammerill.com did not answer after deploy" >&2
+          exit 1
 
   deploy-2:
     name: Deploy (try 2)
@@ -293,8 +305,10 @@ jobs:
     outputs: *deploy-outputs
     steps: *deploy-steps
 
-  check:
-    name: Check site
+  # Records the deployment and deletes the site artifact. Nothing here talks
+  # to the server: this runner might not reach it.
+  deployed:
+    name: Deployed
     needs: [deploy-1, deploy-2, deploy-3, deploy-4, deploy-5, deploy-6, deploy-7]
     # Tries that weren't needed are skipped, which would skip this job too
     # without a status function here.
@@ -316,12 +330,3 @@ jobs:
                         --jq '.artifacts[] | select(.name == "site") | .id'); do
             gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id"
           done
-
-      - name: Check site
-        run: |
-          for i in $(seq 1 12); do
-            curl -fsS -o /dev/null https://sm64ex-fpv.hammerill.com && exit 0
-            sleep 5
-          done
-          echo "sm64ex-fpv.hammerill.com did not answer after deploy" >&2
-          exit 1
