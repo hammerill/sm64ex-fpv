@@ -16,11 +16,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  web:
+  build:
     runs-on: ubuntu-24.04
-    environment:
-      name: web
-      url: https://sm64ex-fpv.hammerill.com
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
     steps:
       # side by side, like a local checkout (LIBFPV_DIR defaults to ../libfpv)
       - uses: actions/checkout@v4
@@ -67,8 +66,60 @@ jobs:
           cp build/us_web/sm64.us.f3dex2e.js build/us_web/sm64.us.f3dex2e.wasm build/site/
           cp ../libfpv/LICENSE build/site/libfpv.LICENSE.txt
 
+      # The site holds the game built from the ROM, and a public repo's
+      # artifacts can be downloaded by anyone, so it goes up encrypted, and
+      # `check` deletes it once it is deployed.
+      - name: Encrypt
+        env:
+          DEPLOY_SITE_KEY: ${{ secrets.DEPLOY_SITE_KEY }}
+        run: |
+          set -o pipefail
+          [ -n "$DEPLOY_SITE_KEY" ]
+          tar -C sm64ex-fpv/build/site -cf - . |
+            openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:DEPLOY_SITE_KEY -out site.tar.enc
+
+      - id: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: site
+          path: site.tar.enc
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0    # encrypted, so it doesn't compress
+
+  # Some runners' IPs can't reach the VPS at all (their packets are dropped on
+  # the way), and a runner keeps its IP. So each try is its own job, which gets
+  # a new runner: a try whose sync fails ends green with `unreachable` set,
+  # which starts the next one. Only the last try fails for it.
+  deploy-1:
+    name: Deploy (try 1)
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # No deployment record here: a try that couldn't connect would be recorded
+    # as deployed. The `check` job makes it.
+    environment: &deploy-environment
+      name: web
+      deployment: false
+    outputs: &deploy-outputs
+      unreachable: ${{ steps.deploy.outputs.unreachable }}
+      deployed: ${{ steps.deploy.outputs.deployed }}
+    steps: &deploy-steps
+      - uses: actions/download-artifact@v4
+        with:
+          name: site
+
+      - name: Decrypt
+        env:
+          DEPLOY_SITE_KEY: ${{ secrets.DEPLOY_SITE_KEY }}
+        run: |
+          set -o pipefail
+          mkdir site
+          openssl enc -d -aes-256-cbc -pbkdf2 -pass env:DEPLOY_SITE_KEY -in site.tar.enc |
+            tar -C site -xf -
+
       - name: Deploy
-        working-directory: sm64ex-fpv
+        id: deploy
         env:
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
@@ -79,15 +130,108 @@ jobs:
           # rrsync on the VPS maps / to the site's folder.
           # Runners have no IPv6, so force IPv4 (otherwise a failed IPv4
           # connect is reported as the IPv6 "Network is unreachable").
-          # A sync is safe to rerun, so retry any failure, backing off
-          # 30s, 1m, 2m, 4m, 8m, 10m (~25 min): drops can outlast minutes.
-          for i in 1 2 3 4 5 6 7; do
-            rsync -rtvz --delete-after --delay-updates \
-              -e "ssh -i ~/.ssh/deploy -o IdentitiesOnly=yes -o BatchMode=yes -o AddressFamily=inet -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4" \
-              build/site/ deploy@hammerill.com:/ && exit 0
-            [ "$i" -eq 7 ] && break
-            delay=$((30 << (i - 1))); [ "$delay" -gt 600 ] && delay=600
-            echo "rsync failed (attempt $i/7), retrying in ${delay}s" >&2
-            sleep "$delay"
+          # A sync is safe to rerun, so any failure goes to the next try.
+          rc=0
+          rsync -rtvz --delete-after --delay-updates \
+            -e "ssh -i ~/.ssh/deploy -o IdentitiesOnly=yes -o BatchMode=yes -o AddressFamily=inet -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4" \
+            site/ deploy@hammerill.com:/ || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            echo "deployed=true" >> "$GITHUB_OUTPUT"
+          elif [ "${LAST_TRY:-}" != true ]; then
+            echo "unreachable=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::rsync failed ($rc) from this runner, trying from another one"
+          else
+            exit "$rc"
+          fi
+
+  deploy-2:
+    name: Deploy (try 2)
+    needs: deploy-1
+    if: needs.deploy-1.outputs.unreachable == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: *deploy-environment
+    outputs: *deploy-outputs
+    steps: *deploy-steps
+
+  deploy-3:
+    name: Deploy (try 3)
+    needs: deploy-2
+    if: needs.deploy-2.outputs.unreachable == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: *deploy-environment
+    outputs: *deploy-outputs
+    steps: *deploy-steps
+
+  deploy-4:
+    name: Deploy (try 4)
+    needs: deploy-3
+    if: needs.deploy-3.outputs.unreachable == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: *deploy-environment
+    outputs: *deploy-outputs
+    steps: *deploy-steps
+
+  deploy-5:
+    name: Deploy (try 5)
+    needs: deploy-4
+    if: needs.deploy-4.outputs.unreachable == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: *deploy-environment
+    outputs: *deploy-outputs
+    steps: *deploy-steps
+
+  deploy-6:
+    name: Deploy (try 6)
+    needs: deploy-5
+    if: needs.deploy-5.outputs.unreachable == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: *deploy-environment
+    outputs: *deploy-outputs
+    steps: *deploy-steps
+
+  deploy-7:
+    name: Deploy (try 7)
+    needs: deploy-6
+    if: needs.deploy-6.outputs.unreachable == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      LAST_TRY: true
+    environment: *deploy-environment
+    outputs: *deploy-outputs
+    steps: *deploy-steps
+
+  check:
+    name: Check site
+    needs: [build, deploy-1, deploy-2, deploy-3, deploy-4, deploy-5, deploy-6, deploy-7]
+    # Tries that weren't needed are skipped, which would skip this job too
+    # without a status function here.
+    if: ${{ !cancelled() && contains(needs.*.outputs.deployed, 'true') }}
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write    # delete the site artifact
+    environment:
+      name: web
+      url: https://sm64ex-fpv.hammerill.com
+    steps:
+      # Only after a deploy that went through: a failed last try can then
+      # still be rerun with it.
+      - name: Delete the site artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ needs.build.outputs.artifact-id }}
+        run: gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID"
+
+      - name: Check site
+        run: |
+          for i in $(seq 1 12); do
+            curl -fsS -o /dev/null https://sm64ex-fpv.hammerill.com && exit 0
+            sleep 5
           done
+          echo "sm64ex-fpv.hammerill.com did not answer after deploy" >&2
           exit 1
