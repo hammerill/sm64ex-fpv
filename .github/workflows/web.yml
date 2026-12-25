@@ -16,45 +16,73 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build:
+  # The base ROM comes from a server that some runners can't reach either
+  # (see the deploy tries below), so the build tries the same way: a try that
+  # can't download it ends green with `unreachable` set and the next one
+  # starts on another runner. A build that did start and failed isn't retried.
+  build-1:
+    name: Build (try 1)
     runs-on: ubuntu-24.04
-    outputs:
-      artifact-id: ${{ steps.upload.outputs.artifact-id }}
-    steps:
+    outputs: &build-outputs
+      unreachable: ${{ steps.rom.outputs.unreachable }}
+      built: ${{ steps.built.outputs.built }}
+    steps: &build-steps
+      # First, so a runner that can't reach the server fails fast.
+      - name: Base ROM
+        id: rom
+        env:
+          DEPLOY_BASEROM_URL: ${{ secrets.DEPLOY_BASEROM_URL }}
+        run: |
+          rc=0
+          curl -fsSL --connect-timeout 20 --max-time 600 \
+            "$DEPLOY_BASEROM_URL" -o "$RUNNER_TEMP/baserom.us.z64" || rc=$?
+          # Only failures to reach the server go to the next try (resolve,
+          # connect, timeout, TLS handshake, dropped connection); an HTTP
+          # error such as a 404 would be the same from any runner.
+          case "$rc" in
+            0) echo "fetched=true" >> "$GITHUB_OUTPUT" ;;
+            5|6|7|28|35|52|55|56)
+              if [ "${LAST_TRY:-}" = true ]; then exit "$rc"; fi
+              echo "unreachable=true" >> "$GITHUB_OUTPUT"
+              echo "::warning::base ROM download failed ($rc) from this runner, trying from another one" ;;
+            *) exit "$rc" ;;
+          esac
+
       # side by side, like a local checkout (LIBFPV_DIR defaults to ../libfpv)
-      - uses: actions/checkout@v4
+      - if: steps.rom.outputs.fetched == 'true'
+        uses: actions/checkout@v4
         with:
           path: sm64ex-fpv
 
-      - uses: actions/checkout@v4
+      - if: steps.rom.outputs.fetched == 'true'
+        uses: actions/checkout@v4
         with:
           repository: hammerill/libfpv
           path: libfpv
           submodules: true    # not recursive: SimITL's nested ones are SSH
 
-      - name: Emscripten
+      - if: steps.rom.outputs.fetched == 'true'
+        name: Emscripten
         run: |
           git clone --depth 1 https://github.com/emscripten-core/emsdk.git ~/emsdk
           ~/emsdk/emsdk install 6.0.12
           ~/emsdk/emsdk activate 6.0.12
 
-      - name: Build libfpv
+      - if: steps.rom.outputs.fetched == 'true'
+        name: Build libfpv
         run: |
           source ~/emsdk/emsdk_env.sh
           emcmake cmake -S libfpv -B libfpv/build/web \
             -DLIBFPV_BUILD_TESTS=OFF -DLIBFPV_BUILD_EXAMPLES=OFF
           cmake --build libfpv/build/web -j"$(nproc)"
 
-      - name: Base ROM
-        env:
-          DEPLOY_BASEROM_URL: ${{ secrets.DEPLOY_BASEROM_URL }}
-        run: curl -fsSL "$DEPLOY_BASEROM_URL" -o sm64ex-fpv/baserom.us.z64
-
-      - name: Build
+      - if: steps.rom.outputs.fetched == 'true'
+        name: Build
         working-directory: sm64ex-fpv
         run: |
           source ~/emsdk/emsdk_env.sh
           # web builds import libfpv's assets/configs/hammerill.diff.txt (FPV_BF_CONFIG)
+          cp "$RUNNER_TEMP/baserom.us.z64" baserom.us.z64
           make TARGET_WEB=1 FPV_DRONE=1 FPV_KAMIKAZE=0 -j"$(nproc)"
           mkdir -p build/site
           cp build/us_web/sm64.us.f3dex2e.html build/site/index.html
@@ -69,7 +97,8 @@ jobs:
       # The site holds the game built from the ROM, and a public repo's
       # artifacts can be downloaded by anyone, so it goes up encrypted, and
       # `check` deletes it once it is deployed.
-      - name: Encrypt
+      - if: steps.rom.outputs.fetched == 'true'
+        name: Encrypt
         env:
           DEPLOY_SITE_KEY: ${{ secrets.DEPLOY_SITE_KEY }}
         run: |
@@ -78,7 +107,8 @@ jobs:
           tar -C sm64ex-fpv/build/site -cf - . |
             openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:DEPLOY_SITE_KEY -out site.tar.enc
 
-      - id: upload
+      - if: steps.rom.outputs.fetched == 'true'
+        id: upload
         uses: actions/upload-artifact@v4
         with:
           name: site
@@ -87,13 +117,70 @@ jobs:
           retention-days: 1
           compression-level: 0    # encrypted, so it doesn't compress
 
+      - if: steps.rom.outputs.fetched == 'true'
+        id: built
+        run: echo "built=true" >> "$GITHUB_OUTPUT"
+
+  build-2:
+    name: Build (try 2)
+    needs: build-1
+    if: needs.build-1.outputs.unreachable == 'true'
+    runs-on: ubuntu-24.04
+    outputs: *build-outputs
+    steps: *build-steps
+
+  build-3:
+    name: Build (try 3)
+    needs: build-2
+    if: needs.build-2.outputs.unreachable == 'true'
+    runs-on: ubuntu-24.04
+    outputs: *build-outputs
+    steps: *build-steps
+
+  build-4:
+    name: Build (try 4)
+    needs: build-3
+    if: needs.build-3.outputs.unreachable == 'true'
+    runs-on: ubuntu-24.04
+    outputs: *build-outputs
+    steps: *build-steps
+
+  build-5:
+    name: Build (try 5)
+    needs: build-4
+    if: needs.build-4.outputs.unreachable == 'true'
+    runs-on: ubuntu-24.04
+    outputs: *build-outputs
+    steps: *build-steps
+
+  build-6:
+    name: Build (try 6)
+    needs: build-5
+    if: needs.build-5.outputs.unreachable == 'true'
+    runs-on: ubuntu-24.04
+    outputs: *build-outputs
+    steps: *build-steps
+
+  build-7:
+    name: Build (try 7)
+    needs: build-6
+    if: needs.build-6.outputs.unreachable == 'true'
+    runs-on: ubuntu-24.04
+    env:
+      LAST_TRY: true
+    outputs: *build-outputs
+    steps: *build-steps
+
   # Some runners' IPs can't reach the VPS at all (their packets are dropped on
   # the way), and a runner keeps its IP. So each try is its own job, which gets
   # a new runner: a try whose sync fails ends green with `unreachable` set,
   # which starts the next one. Only the last try fails for it.
   deploy-1:
     name: Deploy (try 1)
-    needs: build
+    needs: [build-1, build-2, build-3, build-4, build-5, build-6, build-7]
+    # Build tries that weren't needed are skipped, which would skip this job
+    # too without a status function here.
+    if: ${{ !cancelled() && contains(needs.*.outputs.built, 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     # No deployment record here: a try that couldn't connect would be recorded
@@ -147,7 +234,7 @@ jobs:
   deploy-2:
     name: Deploy (try 2)
     needs: deploy-1
-    if: needs.deploy-1.outputs.unreachable == 'true'
+    if: ${{ !cancelled() && needs.deploy-1.outputs.unreachable == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: *deploy-environment
@@ -157,7 +244,7 @@ jobs:
   deploy-3:
     name: Deploy (try 3)
     needs: deploy-2
-    if: needs.deploy-2.outputs.unreachable == 'true'
+    if: ${{ !cancelled() && needs.deploy-2.outputs.unreachable == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: *deploy-environment
@@ -167,7 +254,7 @@ jobs:
   deploy-4:
     name: Deploy (try 4)
     needs: deploy-3
-    if: needs.deploy-3.outputs.unreachable == 'true'
+    if: ${{ !cancelled() && needs.deploy-3.outputs.unreachable == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: *deploy-environment
@@ -177,7 +264,7 @@ jobs:
   deploy-5:
     name: Deploy (try 5)
     needs: deploy-4
-    if: needs.deploy-4.outputs.unreachable == 'true'
+    if: ${{ !cancelled() && needs.deploy-4.outputs.unreachable == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: *deploy-environment
@@ -187,7 +274,7 @@ jobs:
   deploy-6:
     name: Deploy (try 6)
     needs: deploy-5
-    if: needs.deploy-5.outputs.unreachable == 'true'
+    if: ${{ !cancelled() && needs.deploy-5.outputs.unreachable == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: *deploy-environment
@@ -197,7 +284,7 @@ jobs:
   deploy-7:
     name: Deploy (try 7)
     needs: deploy-6
-    if: needs.deploy-6.outputs.unreachable == 'true'
+    if: ${{ !cancelled() && needs.deploy-6.outputs.unreachable == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -208,7 +295,7 @@ jobs:
 
   check:
     name: Check site
-    needs: [build, deploy-1, deploy-2, deploy-3, deploy-4, deploy-5, deploy-6, deploy-7]
+    needs: [deploy-1, deploy-2, deploy-3, deploy-4, deploy-5, deploy-6, deploy-7]
     # Tries that weren't needed are skipped, which would skip this job too
     # without a status function here.
     if: ${{ !cancelled() && contains(needs.*.outputs.deployed, 'true') }}
@@ -224,8 +311,11 @@ jobs:
       - name: Delete the site artifact
         env:
           GH_TOKEN: ${{ github.token }}
-          ARTIFACT_ID: ${{ needs.build.outputs.artifact-id }}
-        run: gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID"
+        run: |
+          for id in $(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \
+                        --jq '.artifacts[] | select(.name == "site") | .id'); do
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id"
+          done
 
       - name: Check site
         run: |
